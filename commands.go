@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"net"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -11,28 +11,28 @@ import (
 	"github.com/seanprevity/redis-go/store"
 )
 
-func handlePing(args []resp.Value, conn net.Conn, _ *store.Store) {
+func handlePing(args []resp.Value, w io.Writer, _ *store.Store) {
 	switch len(args) {
 	case 0:
-		resp.WriteSimple(conn, "PONG")
+		resp.WriteSimple(w, "PONG")
 	case 1:
-		resp.WriteBulk(conn, args[0].Str)
+		resp.WriteBulk(w, args[0].Str)
 	default:
-		resp.WriteError(conn, "ERR wrong number of arguments for 'ping' command")
+		resp.WriteError(w, "ERR wrong number of arguments for 'ping' command")
 	}
 }
 
-func handleEcho(args []resp.Value, conn net.Conn, _ *store.Store) {
+func handleEcho(args []resp.Value, w io.Writer, _ *store.Store) {
 	if len(args) != 1 {
-		resp.WriteError(conn, "ERR wrong number of arguments for 'echo' command")
+		resp.WriteError(w, "ERR wrong number of arguments for 'echo' command")
 		return
 	}
-	resp.WriteBulk(conn, args[0].Str)
+	resp.WriteBulk(w, args[0].Str)
 }
 
-func handleSet(args []resp.Value, conn net.Conn, s *store.Store) {
+func handleSet(args []resp.Value, w io.Writer, s *store.Store) {
 	if len(args) < 2 {
-		resp.WriteError(conn, "ERR wrong number of arguments for 'set' command")
+		resp.WriteError(w, "ERR wrong number of arguments for 'set' command")
 		return
 	}
 
@@ -46,18 +46,18 @@ func handleSet(args []resp.Value, conn net.Conn, s *store.Store) {
 		switch opt {
 		case "EX", "PX":
 			if ttl != 0 || i+1 >= len(args) {
-				resp.WriteError(conn, "ERR syntax error")
+				resp.WriteError(w, "ERR syntax error")
 				return
 			}
 
 			n, err := strconv.Atoi(args[i+1].Str)
 			if err != nil {
-				resp.WriteError(conn, "ERR value is not an integer or out of range")
+				resp.WriteError(w, "ERR value is not an integer or out of range")
 				return
 			}
 
 			if n <= 0 {
-				resp.WriteError(conn, "ERR invalid expire time in 'set' command")
+				resp.WriteError(w, "ERR invalid expire time in 'set' command")
 				return
 			}
 
@@ -69,33 +69,33 @@ func handleSet(args []resp.Value, conn net.Conn, s *store.Store) {
 			ttl = time.Duration(n) * unit
 			i++
 		default:
-			resp.WriteError(conn, "ERR syntax error")
+			resp.WriteError(w, "ERR syntax error")
 			return
 		}
 	}
 
 	s.Set(key, value, ttl)
-	resp.WriteSimple(conn, "OK")
+	resp.WriteSimple(w, "OK")
 }
 
-func handleGet(args []resp.Value, conn net.Conn, s *store.Store) {
+func handleGet(args []resp.Value, w io.Writer, s *store.Store) {
 	if len(args) != 1 {
-		resp.WriteError(conn, "ERR wrong number of arguments for 'get' command")
+		resp.WriteError(w, "ERR wrong number of arguments for 'get' command")
 		return
 	}
 
 	val, ok := s.Get(args[0].Str)
 	if !ok {
-		resp.WriteNull(conn)
+		resp.WriteNull(w)
 		return
 	}
 
-	resp.WriteBulk(conn, val)
+	resp.WriteBulk(w, val)
 }
 
-func handleCommand(v resp.Value, conn net.Conn, s *store.Store) {
+func handleCommand(v resp.Value, w io.Writer, s *store.Store) {
 	if v.Typ != '*' || len(v.Array) == 0 {
-		resp.WriteError(conn, "ERR expected array of bulk strings")
+		resp.WriteError(w, "ERR expected array of bulk strings")
 		return
 	}
 
@@ -104,14 +104,14 @@ func handleCommand(v resp.Value, conn net.Conn, s *store.Store) {
 
 	switch cmd {
 	case "PING":
-		handlePing(args, conn, s)
+		handlePing(args, w, s)
 	case "ECHO":
-		handleEcho(args, conn, s)
+		handleEcho(args, w, s)
 	case "SET":
-		handleSet(args, conn, s)
+		handleSet(args, w, s)
 	case "GET":
-		handleGet(args, conn, s)
+		handleGet(args, w, s)
 	default:
-		resp.WriteError(conn, fmt.Sprintf("ERR unknown command '%s'", v.Array[0].Str))
+		resp.WriteError(w, fmt.Sprintf("ERR unknown command '%s'", v.Array[0].Str))
 	}
 }

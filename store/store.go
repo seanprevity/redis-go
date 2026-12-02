@@ -8,6 +8,7 @@ import (
 type Store struct {
 	data map[string]Item
 	lock sync.RWMutex
+	now  func() time.Time
 }
 
 type Item struct {
@@ -21,7 +22,7 @@ func (s *Store) Set(key, value string, ttl time.Duration) {
 
 	item := Item{value: value}
 	if ttl > 0 {
-		item.expireTime = time.Now().Add(ttl)
+		item.expireTime = s.now().Add(ttl)
 	}
 
 	s.data[key] = item
@@ -36,7 +37,7 @@ func (s *Store) Get(key string) (string, bool) {
 		return "", false
 	}
 
-	if !item.expired(time.Now()) {
+	if !item.expired(s.now()) {
 		return item.value, ok
 	}
 
@@ -44,7 +45,7 @@ func (s *Store) Get(key string) (string, bool) {
 	defer s.lock.Unlock()
 
 	// check again in case SET is called
-	if cur, ok := s.data[key]; ok && cur.expired(time.Now()) {
+	if cur, ok := s.data[key]; ok && cur.expired(s.now()) {
 		delete(s.data, key)
 	}
 
@@ -64,5 +65,13 @@ func (it Item) expired(now time.Time) bool {
 func NewStore() *Store {
 	return &Store{
 		data: make(map[string]Item),
+		now:  time.Now,
 	}
+}
+
+// used for tests to manually adjust the time
+func NewStoreWithClock(now func() time.Time) *Store {
+	s := NewStore()
+	s.now = now
+	return s
 }

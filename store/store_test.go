@@ -83,10 +83,11 @@ func TestConcurrentAccess(t *testing.T) {
 }
 
 func TestExpiredKey(t *testing.T) {
-	s := NewStore()
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
 	s.Set("temp", "v", 10*time.Millisecond)
-	time.Sleep(20 * time.Millisecond)
 
+	current = current.Add(11 * time.Millisecond)
 	if got, ok := s.Get("temp"); ok {
 		t.Fatalf(`Get("temp") = %q, %v; want "", false`, got, ok)
 	}
@@ -101,10 +102,24 @@ func TestNotYetExpired(t *testing.T) {
 	}
 }
 
+func TestSetClearsExpiry(t *testing.T) {
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
+	s.Set("k", "old", 10*time.Millisecond)
+	s.Set("k", "new", 0)
+
+	current = current.Add(20 * time.Millisecond)
+	if got, ok := s.Get("k"); !ok || got != "new" {
+		t.Fatalf(`Get("k") = %q, %v; want "new", true`, got, ok)
+	}
+}
+
 func TestConcurrentExpiredGet(t *testing.T) {
-	s := NewStore()
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
 	s.Set("temp", "v", time.Millisecond)
-	time.Sleep(5 * time.Millisecond)
+
+	current = current.Add(5 * time.Millisecond)
 
 	var wg sync.WaitGroup
 	for range 100 {
