@@ -4,11 +4,12 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSetThenGet(t *testing.T) {
 	s := NewStore()
-	s.Set("name", "sean")
+	s.Set("name", "sean", 0)
 
 	got, ok := s.Get("name")
 	if !ok || got != "sean" {
@@ -27,8 +28,8 @@ func TestMissingKey(t *testing.T) {
 
 func TestKeyOverwrite(t *testing.T) {
 	s := NewStore()
-	s.Set("name", "sean")
-	s.Set("name", "shohan")
+	s.Set("name", "sean", 0)
+	s.Set("name", "shohan", 0)
 
 	got, ok := s.Get("name")
 	if !ok || got != "shohan" {
@@ -38,7 +39,7 @@ func TestKeyOverwrite(t *testing.T) {
 
 func TestEmptyKeys(t *testing.T) {
 	s := NewStore()
-	s.Set("k", "")
+	s.Set("k", "", 0)
 
 	got, ok := s.Get("k")
 	if !ok || got != "" {
@@ -48,8 +49,8 @@ func TestEmptyKeys(t *testing.T) {
 
 func TestSetSeparateKeys(t *testing.T) {
 	s := NewStore()
-	s.Set("a", "val1")
-	s.Set("b", "val2")
+	s.Set("a", "val1", 0)
+	s.Set("b", "val2", 0)
 
 	if got, ok := s.Get("a"); got != "val1" || !ok {
 		t.Fatalf(`Get("a") = %q, %v; want "val1", true`, got, ok)
@@ -67,7 +68,7 @@ func TestConcurrentAccess(t *testing.T) {
 	for i := range 100 {
 		wg.Go(func() {
 			key := fmt.Sprintf("key%d", i)
-			s.Set(key, "v")
+			s.Set(key, "v", 0)
 			s.Get(key)
 		})
 	}
@@ -76,7 +77,42 @@ func TestConcurrentAccess(t *testing.T) {
 	for i := range 100 {
 		key := fmt.Sprintf("key%d", i)
 		if got, ok := s.Get(key); got != "v" || !ok {
-			t.Fatalf(`Get(key%d) = %q, %v; want "v", true`, i, got, ok)
+			t.Errorf(`Get(key%d) = %q, %v; want "v", true`, i, got, ok)
 		}
 	}
+}
+
+func TestExpiredKey(t *testing.T) {
+	s := NewStore()
+	s.Set("temp", "v", 10*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+
+	if got, ok := s.Get("temp"); ok {
+		t.Fatalf(`Get("temp") = %q, %v; want "", false`, got, ok)
+	}
+}
+
+func TestNotYetExpired(t *testing.T) {
+	s := NewStore()
+	s.Set("temp", "v", time.Hour)
+
+	if got, ok := s.Get("temp"); !ok || got != "v" {
+		t.Fatalf(`Get("temp") = %q, %v; want "v", true`, got, ok)
+	}
+}
+
+func TestConcurrentExpiredGet(t *testing.T) {
+	s := NewStore()
+	s.Set("temp", "v", time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() {
+			if _, ok := s.Get("temp"); ok {
+				t.Errorf("expired key returned")
+			}
+		})
+	}
+	wg.Wait()
 }
