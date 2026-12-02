@@ -2,6 +2,7 @@ package resp
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"reflect"
@@ -159,5 +160,84 @@ func TestPipelined(t *testing.T) {
 	// Check nothing is left over
 	if _, err := ReadValue(r); !errors.Is(err, io.EOF) {
 		t.Errorf("expected io.EOF after all values, got %v", err)
+	}
+}
+
+func TestWriteRoundTrip(t *testing.T) {
+	tests := []struct {
+		name      string
+		write     func(w io.Writer) error
+		wantBytes string
+		want      Value
+	}{
+		{
+			name:      "simple string",
+			write:     func(w io.Writer) error { return WriteSimple(w, "OK") },
+			wantBytes: "+OK\r\n",
+			want:      Value{Typ: '+', Str: "OK"},
+		},
+		{
+			name:      "bulk string",
+			write:     func(w io.Writer) error { return WriteBulk(w, "hello") },
+			wantBytes: "$5\r\nhello\r\n",
+			want:      Value{Typ: '$', Str: "hello"},
+		},
+		{
+			name:      "error string",
+			write:     func(w io.Writer) error { return WriteError(w, "ERR protocol error") },
+			wantBytes: "-ERR protocol error\r\n",
+			want:      Value{Typ: '-', Str: "ERR protocol error"},
+		},
+		{
+			name:      "null string",
+			write:     func(w io.Writer) error { return WriteNull(w) },
+			wantBytes: "$-1\r\n",
+			want:      Value{Typ: '$', Null: true},
+		},
+		{
+			name:      "integer string",
+			write:     func(w io.Writer) error { return WriteInteger(w, 42) },
+			wantBytes: ":42\r\n",
+			want:      Value{Typ: ':', Num: 42},
+		},
+		{
+			name:      "negative integer string",
+			write:     func(w io.Writer) error { return WriteInteger(w, -7) },
+			wantBytes: ":-7\r\n",
+			want:      Value{Typ: ':', Num: -7},
+		},
+		{
+			name:      "bulk string with CRLF",
+			write:     func(w io.Writer) error { return WriteBulk(w, "he\r\nllo") },
+			wantBytes: "$7\r\nhe\r\nllo\r\n",
+			want:      Value{Typ: '$', Str: "he\r\nllo"},
+		},
+		{
+			name:      "empty bulk string",
+			write:     func(w io.Writer) error { return WriteBulk(w, "") },
+			wantBytes: "$0\r\n\r\n",
+			want:      Value{Typ: '$', Str: ""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := tt.write(&buf); err != nil {
+				t.Fatalf("write failed: %v", err)
+			}
+
+			if got := buf.String(); got != tt.wantBytes {
+				t.Fatalf("bytes = %q; want %q", got, tt.wantBytes)
+			}
+
+			got, err := ReadValue(bufio.NewReader(&buf))
+			if err != nil {
+				t.Fatalf("read back failed: %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }
