@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"syscall"
+	"time"
 
 	"github.com/seanprevity/redis-go/resp"
 	"github.com/seanprevity/redis-go/store"
@@ -40,7 +41,9 @@ func main() {
 		return
 	}
 
-	st := store.NewStore()
+	s := store.NewStore()
+	s.StartExpiry(100 * time.Millisecond)
+	defer s.Close()
 
 	for {
 		conn, err := ln.Accept()
@@ -49,7 +52,6 @@ func main() {
 			fmt.Println("accept failed:", err)
 			continue
 		}
-
-		go handleConnection(conn, st)
+		go handleConnection(conn, s)
 	}
 }

@@ -131,3 +131,146 @@ func TestConcurrentExpiredGet(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDeleteExpired(t *testing.T) {
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
+	s.Set("temp", "v", 500*time.Millisecond)
+
+	s.deleteExpired()
+	if got, ok := s.Get("temp"); !ok || got != "v" {
+		t.Fatalf(`Get("temp") = %q, %v; want "v", true`, got, ok)
+	}
+
+	current = current.Add(501 * time.Millisecond)
+	s.deleteExpired()
+	if _, ok := s.data["temp"]; ok {
+		t.Fatal("expired key still in map after DeleteExpired")
+	}
+	assertConsistent(t, s)
+}
+
+func TestDeleteMultipleExpired(t *testing.T) {
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
+
+	for i := range 100 {
+		s.Set(fmt.Sprintf("temp%d", i), "v", 500*time.Millisecond)
+	}
+
+	current = current.Add(501 * time.Millisecond)
+	s.deleteExpired()
+	for i := range 100 {
+		if _, ok := s.data[fmt.Sprintf("temp%d", i)]; ok {
+			t.Fatal("expired keys still in map after batch DeleteExpired")
+		}
+	}
+	assertConsistent(t, s)
+}
+
+func TestDeleteNoExpiration(t *testing.T) {
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
+	s.Set("temp", "v", 0)
+
+	current = current.Add(500 * time.Hour)
+	s.deleteExpired()
+	if _, ok := s.data["temp"]; !ok {
+		t.Fatal("key without TTL deleted from DeleteExpired")
+	}
+}
+
+func assertConsistent(t *testing.T, s *Store) {
+	t.Helper()
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+
+	for key := range s.expires {
+		if _, ok := s.data[key]; !ok {
+			t.Fatalf("key %q in expires but not in data", key)
+		}
+	}
+}
+
+func TestLazyDeleteCleansBothMaps(t *testing.T) {
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
+	s.Set("temp", "v", 10*time.Second)
+
+	current = current.Add(11 * time.Second)
+	s.Get("temp")
+
+	if _, ok := s.expires["temp"]; ok {
+		t.Fatal("expired key still in expires after lazy delete")
+	}
+	assertConsistent(t, s)
+}
+
+func TestRemove(t *testing.T) {
+	s := NewStore()
+	s.Set("temp", "v", time.Hour)
+	s.Remove("temp")
+
+	if _, ok := s.Get("temp"); ok {
+		t.Fatal("removed key still readable")
+	}
+	if _, ok := s.expires["temp"]; ok {
+		t.Fatal("removed key still in expires")
+	}
+}
+
+// A mix of short TTLs (expired), long TTLs (not expired), and no TTL.
+func TestDeleteExpiredMixed(t *testing.T) {
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
+
+	for i := range 50 {
+		s.Set(fmt.Sprintf("short%d", i), "v", time.Second)
+		s.Set(fmt.Sprintf("long%d", i), "v", time.Hour)
+		s.Set(fmt.Sprintf("forever%d", i), "v", 0)
+	}
+
+	current = current.Add(2 * time.Second)
+	s.deleteExpired()
+
+	for i := range 50 {
+		for _, prefix := range []string{"long", "forever"} {
+			key := fmt.Sprintf("%s%d", prefix, i)
+			if _, ok := s.data[key]; !ok {
+				t.Fatalf("unexpired key %q was deleted", key)
+			}
+		}
+	}
+	assertConsistent(t, s)
+}
+
+func TestStartExpiry(t *testing.T) {
+	s := NewStore()
+	s.Set("temp", "v", 50*time.Millisecond)
+	s.StartExpiry(10 * time.Millisecond)
+	defer s.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.lock.RLock() // the goroutine is writing, so reads need the lock
+		_, ok := s.data["temp"]
+		s.lock.RUnlock()
+		if !ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("background expiry never removed the key")
+}
+
+func TestCloseWithoutStart(t *testing.T) {
+	s := NewStore()
+	s.Close() // must not panic
+}
+
+func TestCloseTwice(t *testing.T) {
+	s := NewStore()
+	s.StartExpiry(time.Hour)
+	s.Close()
+	s.Close() // must not panic
+}
