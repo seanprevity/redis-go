@@ -10,11 +10,23 @@ import (
 	"time"
 )
 
+// mustGet is Get for tests that expect a string or a missing key, never an error.
+func mustGet(t *testing.T, s *Store, key string) (string, bool) {
+	t.Helper()
+
+	got, ok, err := s.Get(key)
+	if err != nil {
+		t.Fatalf("Get(%q): unexpected error: %v", key, err)
+	}
+
+	return got, ok
+}
+
 func TestSetThenGet(t *testing.T) {
 	s := NewStore()
 	s.Set("name", "sean", 0)
 
-	got, ok := s.Get("name")
+	got, ok := mustGet(t, s, "name")
 	if !ok || got != "sean" {
 		t.Fatalf(`Get("name") = %q, %v; want "sean", true`, got, ok)
 	}
@@ -23,7 +35,7 @@ func TestSetThenGet(t *testing.T) {
 func TestMissingKey(t *testing.T) {
 	s := NewStore()
 
-	got, ok := s.Get("missing")
+	got, ok := mustGet(t, s, "missing")
 	if ok || got != "" {
 		t.Fatalf(`Get("missing") = %q, %v; want "", false`, got, ok)
 	}
@@ -34,7 +46,7 @@ func TestKeyOverwrite(t *testing.T) {
 	s.Set("name", "sean", 0)
 	s.Set("name", "shohan", 0)
 
-	got, ok := s.Get("name")
+	got, ok := mustGet(t, s, "name")
 	if !ok || got != "shohan" {
 		t.Fatalf(`Get("name") = %q, %v; want "shohan", true`, got, ok)
 	}
@@ -44,7 +56,7 @@ func TestEmptyKeys(t *testing.T) {
 	s := NewStore()
 	s.Set("k", "", 0)
 
-	got, ok := s.Get("k")
+	got, ok := mustGet(t, s, "k")
 	if !ok || got != "" {
 		t.Fatalf(`Get("k") = %q, %v; want "", true`, got, ok)
 	}
@@ -55,11 +67,11 @@ func TestSetSeparateKeys(t *testing.T) {
 	s.Set("a", "val1", 0)
 	s.Set("b", "val2", 0)
 
-	if got, ok := s.Get("a"); got != "val1" || !ok {
+	if got, ok := mustGet(t, s, "a"); got != "val1" || !ok {
 		t.Fatalf(`Get("a") = %q, %v; want "val1", true`, got, ok)
 	}
 
-	if got, ok := s.Get("b"); got != "val2" || !ok {
+	if got, ok := mustGet(t, s, "b"); got != "val2" || !ok {
 		t.Fatalf(`Get("b") = %q, %v; want "val2", true`, got, ok)
 	}
 }
@@ -79,7 +91,7 @@ func TestConcurrentAccess(t *testing.T) {
 
 	for i := range 100 {
 		key := fmt.Sprintf("key%d", i)
-		if got, ok := s.Get(key); got != "v" || !ok {
+		if got, ok := mustGet(t, s, key); got != "v" || !ok {
 			t.Errorf(`Get(key%d) = %q, %v; want "v", true`, i, got, ok)
 		}
 	}
@@ -91,7 +103,7 @@ func TestExpiredKey(t *testing.T) {
 	s.Set("temp", "v", 10*time.Millisecond)
 
 	current = current.Add(11 * time.Millisecond)
-	if got, ok := s.Get("temp"); ok {
+	if got, ok := mustGet(t, s, "temp"); ok {
 		t.Fatalf(`Get("temp") = %q, %v; want "", false`, got, ok)
 	}
 }
@@ -100,7 +112,7 @@ func TestNotYetExpired(t *testing.T) {
 	s := NewStore()
 	s.Set("temp", "v", time.Hour)
 
-	if got, ok := s.Get("temp"); !ok || got != "v" {
+	if got, ok := mustGet(t, s, "temp"); !ok || got != "v" {
 		t.Fatalf(`Get("temp") = %q, %v; want "v", true`, got, ok)
 	}
 }
@@ -112,7 +124,7 @@ func TestSetClearsExpiry(t *testing.T) {
 	s.Set("k", "new", 0)
 
 	current = current.Add(20 * time.Millisecond)
-	if got, ok := s.Get("k"); !ok || got != "new" {
+	if got, ok := mustGet(t, s, "k"); !ok || got != "new" {
 		t.Fatalf(`Get("k") = %q, %v; want "new", true`, got, ok)
 	}
 }
@@ -127,7 +139,7 @@ func TestConcurrentExpiredGet(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 100 {
 		wg.Go(func() {
-			if _, ok := s.Get("temp"); ok {
+			if _, ok, err := s.Get("temp"); ok || err != nil {
 				t.Errorf("expired key returned")
 			}
 		})
@@ -141,7 +153,7 @@ func TestDeleteExpired(t *testing.T) {
 	s.Set("temp", "v", 500*time.Millisecond)
 
 	s.deleteExpired()
-	if got, ok := s.Get("temp"); !ok || got != "v" {
+	if got, ok := mustGet(t, s, "temp"); !ok || got != "v" {
 		t.Fatalf(`Get("temp") = %q, %v; want "v", true`, got, ok)
 	}
 
@@ -223,7 +235,7 @@ func TestRemove(t *testing.T) {
 		t.Fatal("returned true for missing key")
 	}
 
-	if _, ok := s.Get("temp"); ok {
+	if _, ok := mustGet(t, s, "temp"); ok {
 		t.Fatal("removed key still readable")
 	}
 	if _, ok := s.expires["temp"]; ok {
@@ -308,7 +320,7 @@ func TestIncrBy(t *testing.T) {
 	if n, err := s.IncrBy("new", -3); err != nil || n != -2 {
 		t.Fatalf("IncrBy(-3) = %d, %v; want -2, nil", n, err)
 	}
-	if got, _ := s.Get("new"); got != "-2" {
+	if got, _ := mustGet(t, s, "new"); got != "-2" {
 		t.Fatalf(`stored value = %q; want "-2"`, got)
 	}
 }
@@ -320,7 +332,7 @@ func TestIncrByNotInteger(t *testing.T) {
 	if _, err := s.IncrBy("k", 1); !errors.Is(err, ErrNotInteger) {
 		t.Fatalf("err = %v; want ErrNotInteger", err)
 	}
-	if got, _ := s.Get("k"); got != "abc" {
+	if got, _ := mustGet(t, s, "k"); got != "abc" {
 		t.Fatalf("value changed to %q after failed IncrBy", got)
 	}
 }
@@ -357,7 +369,7 @@ func TestConcurrentIncrBy(t *testing.T) {
 	}
 	wg.Wait()
 
-	if got, _ := s.Get("n"); got != "100" {
+	if got, _ := mustGet(t, s, "n"); got != "100" {
 		t.Fatalf("after 100 concurrent increments got %q; want \"100\"", got)
 	}
 }
@@ -381,5 +393,20 @@ func TestTTL(t *testing.T) {
 	}
 	if _, _, exists := s.TTL("gone"); exists {
 		t.Error("expired key reported as existing")
+	}
+}
+
+func TestWrongType(t *testing.T) {
+	s := NewStore()
+	s.data["l"] = []string{"a"} // stand-in for a list until the list type exists
+
+	if _, _, err := s.Get("l"); !errors.Is(err, ErrWrongType) {
+		t.Errorf("Get: err = %v; want ErrWrongType", err)
+	}
+	if _, err := s.IncrBy("l", 1); !errors.Is(err, ErrWrongType) {
+		t.Errorf("IncrBy: err = %v; want ErrWrongType", err)
+	}
+	if !s.Exists("l") {
+		t.Error("Exists returned false for a non-string key")
 	}
 }

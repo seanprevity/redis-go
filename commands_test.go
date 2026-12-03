@@ -160,12 +160,12 @@ func TestSetExpiryUnits(t *testing.T) {
 			handleCommand(cmd(tt.args...), &buf, s)
 
 			current = start.Add(tt.stillAlive)
-			if _, ok := s.Get("k"); !ok {
+			if _, ok, _ := s.Get("k"); !ok {
 				t.Fatalf("key gone after %v; should still exist", tt.stillAlive)
 			}
 
 			current = start.Add(tt.goneAfter)
-			if _, ok := s.Get("k"); ok {
+			if _, ok, _ := s.Get("k"); ok {
 				t.Fatalf("key still exists after %v; should be gone", tt.goneAfter)
 			}
 		})

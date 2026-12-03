@@ -97,7 +97,11 @@ func handleGet(args []resp.Value, w io.Writer, s *store.Store) {
 		return
 	}
 
-	val, ok := s.Get(args[0].Str)
+	val, ok, err := s.Get(args[0].Str)
+	if err != nil {
+		resp.WriteError(w, err.Error())
+		return
+	}
 	if !ok {
 		resp.WriteNull(w)
 		return
@@ -131,7 +135,7 @@ func handleExists(args []resp.Value, w io.Writer, s *store.Store) {
 	exists := 0
 
 	for _, key := range args {
-		if _, ok := s.Get(key.Str); ok {
+		if ok := s.Exists(key.Str); ok {
 			exists++
 		}
 	}
@@ -147,7 +151,7 @@ func handleIncr(args []resp.Value, w io.Writer, s *store.Store) {
 
 	val, err := s.IncrBy(args[0].Str, 1)
 	if err != nil {
-		resp.WriteError(w, "ERR "+err.Error())
+		resp.WriteError(w, err.Error())
 		return
 	}
 	resp.WriteInteger(w, val)
@@ -161,7 +165,7 @@ func handleDecr(args []resp.Value, w io.Writer, s *store.Store) {
 
 	val, err := s.IncrBy(args[0].Str, -1)
 	if err != nil {
-		resp.WriteError(w, "ERR "+err.Error())
+		resp.WriteError(w, err.Error())
 		return
 	}
 	resp.WriteInteger(w, val)

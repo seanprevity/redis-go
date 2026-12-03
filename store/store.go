@@ -9,7 +9,7 @@ import (
 )
 
 type Store struct {
-	data      map[string]string
+	data      map[string]any
 	expires   map[string]time.Time
 	lock      sync.RWMutex
 	now       func() time.Time
@@ -18,8 +18,9 @@ type Store struct {
 }
 
 var (
-	ErrNotInteger = errors.New("value is not an integer or out of range")
+	ErrNotInteger = errors.New("ERR value is not an integer or out of range")
 	ErrOverflow   = errors.New("increment or decrement would overflow")
+	ErrWrongType  = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 )
 
 func (s *Store) Set(key, value string, ttl time.Duration) {
@@ -35,26 +36,37 @@ func (s *Store) Set(key, value string, ttl time.Duration) {
 	s.data[key] = value
 }
 
-func (s *Store) Get(key string) (string, bool) {
+func (s *Store) Get(key string) (string, bool, error) {
 	s.lock.RLock()
 	value, ok := s.data[key]
 	expireTime := s.expires[key]
 	s.lock.RUnlock()
 
 	if !ok {
-		return "", false
+		return "", false, nil
 	}
 
-	if !expired(expireTime, s.now()) {
-		return value, ok
+	if expired(expireTime, s.now()) {
+		s.lock.Lock()
+		s.expireIfNeeded(key)
+		s.lock.Unlock()
+		return "", false, nil
 	}
 
+	str, isString := value.(string)
+	if !isString {
+		return "", false, ErrWrongType
+	}
+	return str, true, nil
+}
+
+func (s *Store) Exists(key string) bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	s.expireIfNeeded(key)
-
-	return "", false
+	_, ok := s.data[key]
+	return ok
 }
 
 func (s *Store) TTL(key string) (remaining time.Duration, hasTTL, exists bool) {
@@ -83,7 +95,11 @@ func (s *Store) IncrBy(key string, delta int64) (int64, error) {
 
 	var n int64
 	if val, ok := s.data[key]; ok {
-		parsed, err := strconv.ParseInt(val, 10, 64)
+		str, isString := val.(string)
+		if !isString {
+			return 0, ErrWrongType
+		}
+		parsed, err := strconv.ParseInt(str, 10, 64)
 		if err != nil {
 			return 0, ErrNotInteger
 		}
@@ -177,7 +193,7 @@ func (s *Store) expireIfNeeded(key string) bool {
 
 func NewStore() *Store {
 	return &Store{
-		data:    make(map[string]string),
+		data:    make(map[string]any),
 		expires: make(map[string]time.Time),
 		now:     time.Now,
 	}
