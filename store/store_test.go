@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -398,7 +399,7 @@ func TestTTL(t *testing.T) {
 
 func TestWrongType(t *testing.T) {
 	s := NewStore()
-	s.data["l"] = []string{"a"} // stand-in for a list until the list type exists
+	s.data["l"] = &list{items: []string{"a"}}
 
 	if _, _, err := s.Get("l"); !errors.Is(err, ErrWrongType) {
 		t.Errorf("Get: err = %v; want ErrWrongType", err)
@@ -408,5 +409,199 @@ func TestWrongType(t *testing.T) {
 	}
 	if !s.Exists("l") {
 		t.Error("Exists returned false for a non-string key")
+	}
+}
+
+func rangeAll(t *testing.T, s *Store, key string) []string {
+	t.Helper()
+	got, err := s.Range(key, 0, -1)
+	if err != nil {
+		t.Fatalf("Range(%q, 0, -1): unexpected error: %v", key, err)
+	}
+	return got
+}
+
+func TestPushOrder(t *testing.T) {
+	s := NewStore()
+
+	if n, err := s.Push("left", []string{"a", "b", "c"}, true); err != nil || n != 3 {
+		t.Fatalf("left Push = %d, %v; want 3, nil", n, err)
+	}
+	if got, want := rangeAll(t, s, "left"), []string{"c", "b", "a"}; !slices.Equal(got, want) {
+		t.Errorf("after LPUSH a b c: %v; want %v", got, want)
+	}
+
+	if n, err := s.Push("right", []string{"a", "b", "c"}, false); err != nil || n != 3 {
+		t.Fatalf("right Push = %d, %v; want 3, nil", n, err)
+	}
+	if got, want := rangeAll(t, s, "right"), []string{"a", "b", "c"}; !slices.Equal(got, want) {
+		t.Errorf("after RPUSH a b c: %v; want %v", got, want)
+	}
+}
+
+func TestPushExistingList(t *testing.T) {
+	s := NewStore()
+	s.Push("l", []string{"a", "b"}, false)
+	s.Push("l", []string{"c"}, false)
+	n, _ := s.Push("l", []string{"z"}, true)
+
+	if n != 4 {
+		t.Errorf("length = %d; want 4", n)
+	}
+	if got, want := rangeAll(t, s, "l"), []string{"z", "a", "b", "c"}; !slices.Equal(got, want) {
+		t.Errorf("list = %v; want %v", got, want)
+	}
+}
+
+func TestPushWrongType(t *testing.T) {
+	s := NewStore()
+	s.Set("s", "v", 0)
+
+	if _, err := s.Push("s", []string{"x"}, true); !errors.Is(err, ErrWrongType) {
+		t.Fatalf("err = %v; want ErrWrongType", err)
+	}
+	if got, _ := mustGet(t, s, "s"); got != "v" {
+		t.Errorf("string value changed to %q after failed Push", got)
+	}
+}
+
+func TestPop(t *testing.T) {
+	s := NewStore()
+	s.Push("l", []string{"a", "b", "c"}, false)
+
+	if got, ok, err := s.Pop("l", true); err != nil || !ok || got != "a" {
+		t.Fatalf("left Pop = %q, %v, %v; want \"a\", true, nil", got, ok, err)
+	}
+	if got, ok, err := s.Pop("l", false); err != nil || !ok || got != "c" {
+		t.Fatalf("right Pop = %q, %v, %v; want \"c\", true, nil", got, ok, err)
+	}
+	if got, ok, err := s.Pop("l", true); err != nil || !ok || got != "b" {
+		t.Fatalf("last Pop = %q, %v, %v; want \"b\", true, nil", got, ok, err)
+	}
+
+	if s.Exists("l") {
+		t.Error("key still exists after popping its last element")
+	}
+	if got, ok, err := s.Pop("l", true); err != nil || ok {
+		t.Errorf("Pop on emptied key = %q, %v, %v; want \"\", false, nil", got, ok, err)
+	}
+	assertConsistent(t, s)
+}
+
+func TestPopMissingAndWrongType(t *testing.T) {
+	s := NewStore()
+
+	if _, ok, err := s.Pop("missing", true); ok || err != nil {
+		t.Errorf("Pop(missing) = %v, %v; want false, nil", ok, err)
+	}
+
+	s.Set("s", "v", 0)
+	if _, _, err := s.Pop("s", true); !errors.Is(err, ErrWrongType) {
+		t.Errorf("Pop(string key): err = %v; want ErrWrongType", err)
+	}
+}
+
+func TestLen(t *testing.T) {
+	s := NewStore()
+
+	if n, err := s.Len("missing"); n != 0 || err != nil {
+		t.Errorf("Len(missing) = %d, %v; want 0, nil", n, err)
+	}
+
+	s.Push("l", []string{"a", "b", "c"}, false)
+	if n, err := s.Len("l"); n != 3 || err != nil {
+		t.Errorf("Len(l) = %d, %v; want 3, nil", n, err)
+	}
+
+	s.Set("s", "v", 0)
+	if _, err := s.Len("s"); !errors.Is(err, ErrWrongType) {
+		t.Errorf("Len(string key): err = %v; want ErrWrongType", err)
+	}
+}
+
+func TestRange(t *testing.T) {
+	s := NewStore()
+	s.Push("l", []string{"a", "b", "c", "d", "e"}, false)
+
+	tests := []struct {
+		start, stop int
+		want        []string
+	}{
+		{0, -1, []string{"a", "b", "c", "d", "e"}},
+		{0, 0, []string{"a"}},
+		{-1, -1, []string{"e"}},
+		{-2, -1, []string{"d", "e"}},
+		{1, 3, []string{"b", "c", "d"}},
+		{3, 100, []string{"d", "e"}},
+		{-100, 1, []string{"a", "b"}},
+		{-100, 100, []string{"a", "b", "c", "d", "e"}},
+		{2, 1, []string{}},
+		{5, 10, []string{}},
+		{-100, -50, []string{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%d_%d", tt.start, tt.stop), func(t *testing.T) {
+			got, err := s.Range("l", tt.start, tt.stop)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Range(%d, %d) = %v; want %v", tt.start, tt.stop, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRangeMissingAndWrongType(t *testing.T) {
+	s := NewStore()
+
+	if got, err := s.Range("missing", 0, -1); len(got) != 0 || err != nil {
+		t.Errorf("Range(missing) = %v, %v; want empty, nil", got, err)
+	}
+
+	s.Set("s", "v", 0)
+	if _, err := s.Range("s", 0, -1); !errors.Is(err, ErrWrongType) {
+		t.Errorf("Range(string key): err = %v; want ErrWrongType", err)
+	}
+}
+
+func TestRangeReturnsCopy(t *testing.T) {
+	s := NewStore()
+	s.Push("l", []string{"a", "b"}, false)
+
+	got := rangeAll(t, s, "l")
+	got[0] = "changed"
+
+	if after := rangeAll(t, s, "l"); after[0] != "a" {
+		t.Errorf("stored list was modified through Range's result: %v", after)
+	}
+}
+
+func TestSetReplacesList(t *testing.T) {
+	s := NewStore()
+	s.Push("k", []string{"a"}, false)
+	s.Set("k", "v", 0)
+
+	if got, ok := mustGet(t, s, "k"); !ok || got != "v" {
+		t.Errorf("Get after SET = %q, %v; want \"v\", true", got, ok)
+	}
+	if _, err := s.Len("k"); !errors.Is(err, ErrWrongType) {
+		t.Errorf("Len after SET: err = %v; want ErrWrongType", err)
+	}
+}
+
+func TestConcurrentPush(t *testing.T) {
+	s := NewStore()
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			s.Push("l", []string{fmt.Sprint(i)}, i%2 == 0)
+		})
+	}
+	wg.Wait()
+
+	if n, err := s.Len("l"); n != 100 || err != nil {
+		t.Fatalf("Len after 100 concurrent pushes = %d, %v; want 100, nil", n, err)
 	}
 }

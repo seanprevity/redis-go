@@ -17,9 +17,13 @@ type Store struct {
 	closeOnce sync.Once
 }
 
+type list struct {
+	items []string
+}
+
 var (
 	ErrNotInteger = errors.New("ERR value is not an integer or out of range")
-	ErrOverflow   = errors.New("increment or decrement would overflow")
+	ErrOverflow   = errors.New("ERR increment or decrement would overflow")
 	ErrWrongType  = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 )
 
@@ -34,6 +38,33 @@ func (s *Store) Set(key, value string, ttl time.Duration) {
 	}
 
 	s.data[key] = value
+}
+
+func (s *Store) Push(key string, values []string, left bool) (int, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	l, exists, err := s.getList(key)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		l = &list{}
+		s.data[key] = l
+	}
+
+	if left {
+		n := len(values)
+		reversed := make([]string, n)
+		for i, v := range values {
+			reversed[n-1-i] = v
+		}
+		l.items = append(reversed, l.items...)
+	} else {
+		l.items = append(l.items, values...)
+	}
+
+	return len(l.items), nil
 }
 
 func (s *Store) Get(key string) (string, bool, error) {
@@ -58,6 +89,22 @@ func (s *Store) Get(key string) (string, bool, error) {
 		return "", false, ErrWrongType
 	}
 	return str, true, nil
+}
+
+func (s *Store) getList(key string) (l *list, exists bool, err error) {
+	s.expireIfNeeded(key)
+
+	value, ok := s.data[key]
+	if !ok {
+		return nil, false, nil
+	}
+
+	l, isList := value.(*list)
+	if !isList {
+		return nil, true, ErrWrongType
+	}
+
+	return l, true, nil
 }
 
 func (s *Store) Exists(key string) bool {
@@ -130,6 +177,35 @@ func (s *Store) Remove(key string) bool {
 	return false
 }
 
+func (s *Store) Pop(key string, left bool) (string, bool, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	l, exists, err := s.getList(key)
+	if err != nil {
+		return "", false, err
+	}
+	if !exists {
+		return "", false, nil
+	}
+
+	n := len(l.items)
+	var pop string
+	if left {
+		pop = l.items[0]
+		l.items = l.items[1:]
+	} else {
+		pop = l.items[n-1]
+		l.items = l.items[:n-1]
+	}
+
+	if n-1 == 0 {
+		delete(s.data, key)
+		delete(s.expires, key)
+	}
+	return pop, true, nil
+}
+
 func (s *Store) deleteExpired() {
 	for {
 		s.lock.Lock()
@@ -189,6 +265,48 @@ func (s *Store) expireIfNeeded(key string) bool {
 		return true
 	}
 	return false
+}
+
+func (s *Store) Len(key string) (int, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	l, exists, err := s.getList(key)
+	if err != nil || !exists {
+		return 0, err
+	}
+	return len(l.items), nil
+}
+
+func (s *Store) Range(key string, start, stop int) ([]string, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	l, exists, err := s.getList(key)
+	if err != nil || !exists {
+		return []string{}, err
+	}
+
+	n := len(l.items)
+	if start < 0 {
+		start += n
+		if start < 0 {
+			start = 0
+		}
+	}
+	if stop < 0 {
+		stop += n
+	}
+	if stop >= n {
+		stop = n - 1
+	}
+	if start > stop || start >= n {
+		return []string{}, nil
+	}
+
+	res := make([]string, stop-start+1)
+	copy(res, l.items[start:stop+1])
+	return res, nil
 }
 
 func NewStore() *Store {
