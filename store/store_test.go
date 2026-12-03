@@ -1,7 +1,10 @@
 package store
 
 import (
+	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -209,7 +212,16 @@ func TestLazyDeleteCleansBothMaps(t *testing.T) {
 func TestRemove(t *testing.T) {
 	s := NewStore()
 	s.Set("temp", "v", time.Hour)
-	s.Remove("temp")
+
+	removedTrue := s.Remove("temp")
+	if !removedTrue {
+		t.Fatal("returned false for valid key")
+	}
+
+	removedFalse := s.Remove("missing")
+	if removedFalse {
+		t.Fatal("returned true for missing key")
+	}
 
 	if _, ok := s.Get("temp"); ok {
 		t.Fatal("removed key still readable")
@@ -217,6 +229,18 @@ func TestRemove(t *testing.T) {
 	if _, ok := s.expires["temp"]; ok {
 		t.Fatal("removed key still in expires")
 	}
+
+	current := time.Now()
+	s2 := NewStoreWithClock(func() time.Time { return current })
+	s2.Set("old", "v", time.Second)
+
+	current = current.Add(2 * time.Second)
+	if s2.Remove("old") {
+		t.Fatal("returned true for expired key")
+	}
+
+	assertConsistent(t, s)
+	assertConsistent(t, s2)
 }
 
 // A mix of short TTLs (expired), long TTLs (not expired), and no TTL.
@@ -273,4 +297,89 @@ func TestCloseTwice(t *testing.T) {
 	s.StartExpiry(time.Hour)
 	s.Close()
 	s.Close() // must not panic
+}
+
+func TestIncrBy(t *testing.T) {
+	s := NewStore()
+
+	if n, err := s.IncrBy("new", 1); err != nil || n != 1 {
+		t.Fatalf("IncrBy(new key) = %d, %v; want 1, nil", n, err)
+	}
+	if n, err := s.IncrBy("new", -3); err != nil || n != -2 {
+		t.Fatalf("IncrBy(-3) = %d, %v; want -2, nil", n, err)
+	}
+	if got, _ := s.Get("new"); got != "-2" {
+		t.Fatalf(`stored value = %q; want "-2"`, got)
+	}
+}
+
+func TestIncrByNotInteger(t *testing.T) {
+	s := NewStore()
+	s.Set("k", "abc", 0)
+
+	if _, err := s.IncrBy("k", 1); !errors.Is(err, ErrNotInteger) {
+		t.Fatalf("err = %v; want ErrNotInteger", err)
+	}
+	if got, _ := s.Get("k"); got != "abc" {
+		t.Fatalf("value changed to %q after failed IncrBy", got)
+	}
+}
+
+func TestIncrByOverflow(t *testing.T) {
+	s := NewStore()
+	s.Set("max", strconv.FormatInt(math.MaxInt64, 10), 0)
+	s.Set("min", strconv.FormatInt(math.MinInt64, 10), 0)
+
+	if _, err := s.IncrBy("max", 1); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("MaxInt64+1: err = %v; want ErrOverflow", err)
+	}
+	if _, err := s.IncrBy("min", -1); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("MinInt64-1: err = %v; want ErrOverflow", err)
+	}
+}
+
+func TestIncrByKeepsTTL(t *testing.T) {
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
+	s.Set("n", "5", 10*time.Second)
+	s.IncrBy("n", 1)
+
+	if rem, hasTTL, _ := s.TTL("n"); !hasTTL || rem != 10*time.Second {
+		t.Fatalf("TTL after IncrBy = %v, %v; want 10s, true", rem, hasTTL)
+	}
+}
+
+func TestConcurrentIncrBy(t *testing.T) {
+	s := NewStore()
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() { s.IncrBy("n", 1) })
+	}
+	wg.Wait()
+
+	if got, _ := s.Get("n"); got != "100" {
+		t.Fatalf("after 100 concurrent increments got %q; want \"100\"", got)
+	}
+}
+
+func TestTTL(t *testing.T) {
+	current := time.Now()
+	s := NewStoreWithClock(func() time.Time { return current })
+	s.Set("forever", "v", 0)
+	s.Set("temp", "v", 10*time.Second)
+	s.Set("gone", "v", time.Second)
+	current = current.Add(4 * time.Second)
+
+	if _, _, exists := s.TTL("missing"); exists {
+		t.Error("missing key reported as existing")
+	}
+	if _, hasTTL, exists := s.TTL("forever"); !exists || hasTTL {
+		t.Errorf("forever: hasTTL=%v exists=%v; want false, true", hasTTL, exists)
+	}
+	if rem, hasTTL, exists := s.TTL("temp"); !exists || !hasTTL || rem != 6*time.Second {
+		t.Errorf("temp: %v, %v, %v; want 6s, true, true", rem, hasTTL, exists)
+	}
+	if _, _, exists := s.TTL("gone"); exists {
+		t.Error("expired key reported as existing")
+	}
 }

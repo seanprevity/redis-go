@@ -52,13 +52,11 @@ func TestCommandReplies(t *testing.T) {
 		{"get missing key", cmd("GET", "nope"), "$-1\r\n"},
 		{"get no args", cmd("GET"), wrongArgs("get")},
 
-		// SET: valid
+		// SET
 		{"set", cmd("SET", "k", "v"), "+OK\r\n"},
 		{"set EX", cmd("SET", "k", "v", "EX", "10"), "+OK\r\n"},
 		{"set PX", cmd("SET", "k", "v", "PX", "500"), "+OK\r\n"},
 		{"set lowercase option", cmd("SET", "k", "v", "px", "500"), "+OK\r\n"},
-
-		// SET: invalid
 		{"set missing value", cmd("SET", "k"), wrongArgs("set")},
 		{"set EX missing number", cmd("SET", "k", "v", "EX"), syntaxErr},
 		{"set EX non-numeric", cmd("SET", "k", "v", "EX", "abc"), notIntErr},
@@ -66,6 +64,31 @@ func TestCommandReplies(t *testing.T) {
 		{"set PX negative", cmd("SET", "k", "v", "PX", "-5"), badExpireErr},
 		{"set EX and PX together", cmd("SET", "k", "v", "EX", "10", "PX", "100"), syntaxErr},
 		{"set unknown option", cmd("SET", "k", "v", "FOO", "5"), syntaxErr},
+
+		// TTL
+		{"ttl too many args", cmd("TTL", "a", "b"), wrongArgs("ttl")},
+		{"ttl missing key", cmd("TTL", "missing"), ":-2\r\n"},
+		{"ttl no args", cmd("TTL"), wrongArgs("ttl")},
+
+		// PTTL
+		{"pttl no args", cmd("PTTL"), wrongArgs("pttl")},
+		{"pttl missing key", cmd("PTTL", "mising"), ":-2\r\n"},
+
+		// INCR
+		{"incr new key", cmd("INCR", "n"), ":1\r\n"},
+		{"incr no args", cmd("INCR"), wrongArgs("incr")},
+
+		// DECR
+		{"decr new key", cmd("DECR", "n"), ":-1\r\n"},
+		{"decr no args", cmd("DECR"), wrongArgs("decr")},
+
+		// DEL
+		{"del missing key", cmd("DEL", "never"), ":0\r\n"},
+		{"del no args", cmd("DEL"), wrongArgs("del")},
+
+		// EXISTS
+		{"exists missing key", cmd("EXISTS", "nope"), ":0\r\n"},
+		{"exists no args", cmd("EXISTS"), wrongArgs("exists")},
 	}
 
 	for _, tt := range tests {
@@ -80,17 +103,39 @@ func TestCommandReplies(t *testing.T) {
 	}
 }
 
-// Checks SET's effect on the store, not just its reply.
-func TestSetThenGetCommand(t *testing.T) {
-	s := store.NewStore()
+// run sends commands in order to one store and returns the last reply.
+func run(s *store.Store, cmds ...resp.Value) string {
 	var buf bytes.Buffer
+	for _, c := range cmds {
+		buf.Reset()
+		handleCommand(c, &buf, s)
+	}
+	return buf.String()
+}
 
-	handleCommand(cmd("SET", "name", "sean"), &buf, s)
-	buf.Reset()
-	handleCommand(cmd("GET", "name"), &buf, s)
+func TestCommandSequences(t *testing.T) {
+	tests := []struct {
+		name string
+		cmds []resp.Value
+		want string
+	}{
+		{"get after set", []resp.Value{cmd("SET", "k", "v"), cmd("GET", "k")}, "$1\r\nv\r\n"},
+		{"incr existing", []resp.Value{cmd("SET", "n", "5"), cmd("INCR", "n")}, ":6\r\n"},
+		{"incr non-integer", []resp.Value{cmd("SET", "k", "abc"), cmd("INCR", "k")},
+			"-ERR value is not an integer or out of range\r\n"},
+		{"del counts existing only", []resp.Value{cmd("SET", "a", "1"), cmd("SET", "b", "2"), cmd("DEL", "a", "b", "c")}, ":2\r\n"},
+		{"get after del", []resp.Value{cmd("SET", "k", "v"), cmd("DEL", "k"), cmd("GET", "k")}, "$-1\r\n"},
+		{"exists counts duplicates", []resp.Value{cmd("SET", "a", "1"), cmd("EXISTS", "a", "a", "b")}, ":2\r\n"},
+		{"ttl without expiry", []resp.Value{cmd("SET", "k", "v"), cmd("TTL", "k")}, ":-1\r\n"},
+		{"ttl with expiry", []resp.Value{cmd("SET", "k", "v", "EX", "100"), cmd("TTL", "k")}, ":100\r\n"},
+	}
 
-	if got, want := buf.String(), "$4\r\nsean\r\n"; got != want {
-		t.Errorf("GET reply = %q; want %q", got, want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := run(store.NewStore(), tt.cmds...); got != tt.want {
+				t.Errorf("reply = %q; want %q", got, tt.want)
+			}
+		})
 	}
 }
 

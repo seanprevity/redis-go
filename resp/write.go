@@ -30,7 +30,7 @@ func WriteNull(w io.Writer) error {
 }
 
 // writes an integer: :42\r\n
-func WriteInteger(w io.Writer, n int) error {
+func WriteInteger(w io.Writer, n int64) error {
 	_, err := fmt.Fprintf(w, ":%d\r\n", n)
 	return err
 }

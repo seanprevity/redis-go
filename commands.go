@@ -11,6 +11,19 @@ import (
 	"github.com/seanprevity/redis-go/store"
 )
 
+var commandHandlers = map[string]func([]resp.Value, io.Writer, *store.Store){
+	"PING":   handlePing,
+	"ECHO":   handleEcho,
+	"SET":    handleSet,
+	"GET":    handleGet,
+	"DEL":    handleDel,
+	"EXISTS": handleExists,
+	"INCR":   handleIncr,
+	"DECR":   handleDecr,
+	"TTL":    handleTTL,
+	"PTTL":   handlePTTL,
+}
+
 func handlePing(args []resp.Value, w io.Writer, _ *store.Store) {
 	switch len(args) {
 	case 0:
@@ -93,6 +106,96 @@ func handleGet(args []resp.Value, w io.Writer, s *store.Store) {
 	resp.WriteBulk(w, val)
 }
 
+func handleDel(args []resp.Value, w io.Writer, s *store.Store) {
+	if len(args) == 0 {
+		resp.WriteError(w, "ERR wrong number of arguments for 'del' command")
+		return
+	}
+
+	count := 0
+
+	for _, key := range args {
+		if removed := s.Remove(key.Str); removed {
+			count++
+		}
+	}
+
+	resp.WriteInteger(w, int64(count))
+}
+
+func handleExists(args []resp.Value, w io.Writer, s *store.Store) {
+	if len(args) == 0 {
+		resp.WriteError(w, "ERR wrong number of arguments for 'exists' command")
+		return
+	}
+	exists := 0
+
+	for _, key := range args {
+		if _, ok := s.Get(key.Str); ok {
+			exists++
+		}
+	}
+
+	resp.WriteInteger(w, int64(exists))
+}
+
+func handleIncr(args []resp.Value, w io.Writer, s *store.Store) {
+	if len(args) != 1 {
+		resp.WriteError(w, "ERR wrong number of arguments for 'incr' command")
+		return
+	}
+
+	val, err := s.IncrBy(args[0].Str, 1)
+	if err != nil {
+		resp.WriteError(w, "ERR "+err.Error())
+		return
+	}
+	resp.WriteInteger(w, val)
+}
+
+func handleDecr(args []resp.Value, w io.Writer, s *store.Store) {
+	if len(args) != 1 {
+		resp.WriteError(w, "ERR wrong number of arguments for 'decr' command")
+		return
+	}
+
+	val, err := s.IncrBy(args[0].Str, -1)
+	if err != nil {
+		resp.WriteError(w, "ERR "+err.Error())
+		return
+	}
+	resp.WriteInteger(w, val)
+}
+
+func writeTTL(w io.Writer, s *store.Store, key string, unit time.Duration) {
+	remaining, hasTTL, exists := s.TTL(key)
+
+	switch {
+	case !exists:
+		resp.WriteInteger(w, -2)
+	case !hasTTL:
+		resp.WriteInteger(w, -1)
+	default:
+		resp.WriteInteger(w, int64(remaining.Round(unit)/unit))
+	}
+}
+
+func handleTTL(args []resp.Value, w io.Writer, s *store.Store) {
+	if len(args) != 1 {
+		resp.WriteError(w, "ERR wrong number of arguments for 'ttl' command")
+		return
+	}
+	writeTTL(w, s, args[0].Str, time.Second)
+}
+
+func handlePTTL(args []resp.Value, w io.Writer, s *store.Store) {
+	if len(args) != 1 {
+		resp.WriteError(w, "ERR wrong number of arguments for 'pttl' command")
+		return
+	}
+	writeTTL(w, s, args[0].Str, time.Millisecond)
+}
+
 func handleCommand(v resp.Value, w io.Writer, s *store.Store) {
 	if v.Typ != '*' || len(v.Array) == 0 {
 		resp.WriteError(w, "ERR expected array of bulk strings")
@@ -102,16 +205,9 @@ func handleCommand(v resp.Value, w io.Writer, s *store.Store) {
 	cmd := strings.ToUpper(v.Array[0].Str)
 	args := v.Array[1:]
 
-	switch cmd {
-	case "PING":
-		handlePing(args, w, s)
-	case "ECHO":
-		handleEcho(args, w, s)
-	case "SET":
-		handleSet(args, w, s)
-	case "GET":
-		handleGet(args, w, s)
-	default:
+	if handler, ok := commandHandlers[cmd]; ok {
+		handler(args, w, s)
+	} else {
 		resp.WriteError(w, fmt.Sprintf("ERR unknown command '%s'", v.Array[0].Str))
 	}
 }
