@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -251,5 +252,35 @@ func TestWriteRoundTrip(t *testing.T) {
 				t.Errorf("got %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestReadValueTruncated(t *testing.T) {
+	inputs := []string{
+		"*",
+		"*2",
+		"*2\r\n",
+		"*2\r\n$3",
+		"*2\r\n$3\r\nSE",
+		"*1\r\n$3\r\nSET",
+		"*1\r\n$3\r\nSET\r",
+		"+OK",
+		":42",
+	}
+
+	for _, input := range inputs {
+		t.Run(fmt.Sprintf("%q", input), func(t *testing.T) {
+			_, err := ReadValue(bufio.NewReader(strings.NewReader(input)))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("err = %v; want io.ErrUnexpectedEOF", err)
+			}
+		})
+	}
+}
+
+func TestReadValueCleanEOF(t *testing.T) {
+	_, err := ReadValue(bufio.NewReader(strings.NewReader("")))
+	if !errors.Is(err, io.EOF) {
+		t.Errorf("err = %v; want io.EOF", err)
 	}
 }

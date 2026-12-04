@@ -2,6 +2,7 @@ package resp
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -25,6 +26,14 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 		return Value{}, err
 	}
 
+	v, err := readBody(typ, r)
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
+	return v, err
+}
+
+func readBody(typ byte, r *bufio.Reader) (Value, error) {
 	switch typ {
 	case '*':
 		return readArray(r)
@@ -52,7 +61,6 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 	default:
 		return Value{}, fmt.Errorf("unknown type byte: %q", typ)
 	}
-
 }
 
 func readLine(r *bufio.Reader) (string, error) {

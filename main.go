@@ -27,7 +27,7 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 	for {
 		v, err := resp.ReadValue(reader)
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
 				fmt.Println("Client closed connection.")
 				return
 			}

@@ -1,8 +1,6 @@
 package aof
 
 import (
-	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -118,32 +116,6 @@ func TestCorruptFile(t *testing.T) {
 	}
 }
 
-// A crash partway through a write leaves half a command at the end.
-func TestTruncatedLastCommand(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.aof")
-	full := "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
-	partial := "*2\r\n$3\r\nGET\r\n$5\r\nab" // says 5 bytes, only 2 arrive
-	if err := os.WriteFile(path, []byte(full+partial), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	a, err := Open(path, SyncNo)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer a.Close()
-
-	var got []resp.Value
-	err = a.Load(func(v resp.Value) { got = append(got, v) })
-
-	if want := []resp.Value{cmd("SET", "k", "v")}; !reflect.DeepEqual(got, want) {
-		t.Errorf("applied %+v; want only the complete command %+v", got, want)
-	}
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Errorf("err = %v; want io.ErrUnexpectedEOF", err)
-	}
-}
-
 func TestEachPolicyRoundTrips(t *testing.T) {
 	policies := map[string]SyncPolicy{"always": SyncAlways, "everysec": SyncEverySec, "no": SyncNo}
 
@@ -199,5 +171,78 @@ func TestParsePolicy(t *testing.T) {
 		if (err != nil) != tt.wantErr || (!tt.wantErr && got != tt.want) {
 			t.Errorf("ParsePolicy(%q) = %v, %v; want %v, error=%v", tt.in, got, err, tt.want, tt.wantErr)
 		}
+	}
+}
+
+// A crash partway through a write leaves half a command at the end.
+func TestTruncatedLastCommand(t *testing.T) {
+	full := "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+	partials := map[string]string{
+		"only type byte":     "*",
+		"array header":       "*2\r\n",
+		"mid length":         "*2\r\n$3",
+		"mid bulk":           "*2\r\n$3\r\nGE",
+		"missing final CRLF": "*2\r\n$3\r\nGET\r\n$1\r\nk",
+	}
+
+	for name, partial := range partials {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.aof")
+			if err := os.WriteFile(path, []byte(full+partial), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			want := []resp.Value{cmd("SET", "k", "v")}
+			if got := loadAll(t, path); !reflect.DeepEqual(got, want) {
+				t.Fatalf("loaded %+v; want %+v", got, want)
+			}
+
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() != int64(len(full)) {
+				t.Fatalf("file is %d bytes; want truncated to %d", info.Size(), len(full))
+			}
+
+			// After recovering, new appends must produce a clean file.
+			appendAndClose(t, path, cmd("SET", "k2", "v2"))
+			want = append(want, cmd("SET", "k2", "v2"))
+			if got := loadAll(t, path); !reflect.DeepEqual(got, want) {
+				t.Errorf("after appending: loaded %+v; want %+v", got, want)
+			}
+		})
+	}
+}
+
+// Damage in the middle must stop loading, and must NOT truncate the file.
+func TestCorruptInMiddle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	full := "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+	contents := full + "garbage\r\n" + full
+	if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := Open(path, SyncNo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer a.Close()
+
+	var got []resp.Value
+	if err := a.Load(func(v resp.Value) { got = append(got, v) }); err == nil {
+		t.Fatal("Load accepted a file with damage in the middle; want an error")
+	}
+	if len(got) != 1 {
+		t.Errorf("applied %d commands; want only the 1 before the damage", len(got))
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != int64(len(contents)) {
+		t.Errorf("file changed from %d to %d bytes; damaged files must be left alone", len(contents), info.Size())
 	}
 }

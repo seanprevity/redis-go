@@ -116,15 +116,28 @@ func (a *AOF) Load(apply func(resp.Value)) error {
 	defer file.Close()
 
 	reader := bufio.NewReader(file)
+	var good int64 // where last command ended - used for truncating crashed files
+
 	for {
 		v, err := resp.ReadValue(reader)
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			fmt.Fprintf(os.Stderr, "aof: last command is incomplete; truncating %s to %d bytes\n", a.path, good)
+			return a.file.Truncate(good)
+		}
+		if err != nil {
+			return fmt.Errorf("aof: corrupt at byte %d: %w", good, err)
+		}
+
+		apply(v)
+
+		pos, err := file.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return err
 		}
-		apply(v)
+		good = pos - int64(reader.Buffered())
 	}
 }
 
