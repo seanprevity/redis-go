@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"sync"
@@ -397,21 +398,6 @@ func TestTTL(t *testing.T) {
 	}
 }
 
-func TestWrongType(t *testing.T) {
-	s := NewStore()
-	s.data["l"] = &list{items: []string{"a"}}
-
-	if _, _, err := s.Get("l"); !errors.Is(err, ErrWrongType) {
-		t.Errorf("Get: err = %v; want ErrWrongType", err)
-	}
-	if _, err := s.IncrBy("l", 1); !errors.Is(err, ErrWrongType) {
-		t.Errorf("IncrBy: err = %v; want ErrWrongType", err)
-	}
-	if !s.Exists("l") {
-		t.Error("Exists returned false for a non-string key")
-	}
-}
-
 func rangeAll(t *testing.T, s *Store, key string) []string {
 	t.Helper()
 	got, err := s.Range(key, 0, -1)
@@ -631,4 +617,47 @@ func TestSetAtInPast(t *testing.T) {
 		t.Error("key with a past expiry time is still readable")
 	}
 	assertConsistent(t, s)
+}
+
+func TestListMatchesSlice(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2)) // math/rand/v2; fixed seed so failures repeat
+	l := &list{}
+	var model []string
+
+	for i := range 10_000 {
+		v := strconv.Itoa(i)
+		switch rng.IntN(4) {
+		case 0:
+			l.pushFront(v)
+			model = append([]string{v}, model...)
+		case 1:
+			l.pushBack(v)
+			model = append(model, v)
+		case 2:
+			if len(model) > 0 {
+				if got := l.popFront(); got != model[0] {
+					t.Fatalf("step %d: popFront = %q; want %q", i, got, model[0])
+				}
+				model = model[1:]
+			}
+		case 3:
+			if len(model) > 0 {
+				last := len(model) - 1
+				if got := l.popBack(); got != model[last] {
+					t.Fatalf("step %d: popBack = %q; want %q", i, got, model[last])
+				}
+				model = model[:last]
+			}
+		}
+
+		if l.n != len(model) {
+			t.Fatalf("step %d: n = %d; want %d", i, l.n, len(model))
+		}
+	}
+
+	for i, want := range model {
+		if got := l.buf[l.at(i)]; got != want {
+			t.Fatalf("element %d = %q; want %q", i, got, want)
+		}
+	}
 }

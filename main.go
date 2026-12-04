@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -47,7 +50,13 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 func main() {
 	fsyncFlag := flag.String("appendfsync", "everysec", "AOF fsync policy: always, everysec, or no")
 	aofPath := flag.String("aof", "appendonly.aof", "path to the append-only file")
+	pprofFlag := flag.Bool("pprof", false, "serve profiling data on localhost:6060")
 	flag.Parse()
+
+	if *pprofFlag {
+		runtime.SetMutexProfileFraction(1)
+		go http.ListenAndServe("localhost:6060", nil)
+	}
 
 	policy, err := aof.ParsePolicy(*fsyncFlag)
 	if err != nil {

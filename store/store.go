@@ -18,7 +18,9 @@ type Store struct {
 }
 
 type list struct {
-	items []string
+	buf  []string
+	head int
+	n    int
 }
 
 type Expiry struct {
@@ -64,17 +66,16 @@ func (s *Store) Push(key string, values []string, left bool) (int, error) {
 	}
 
 	if left {
-		n := len(values)
-		reversed := make([]string, n)
-		for i, v := range values {
-			reversed[n-1-i] = v
+		for _, v := range values {
+			l.pushFront(v)
 		}
-		l.items = append(reversed, l.items...)
 	} else {
-		l.items = append(l.items, values...)
+		for _, v := range values {
+			l.pushBack(v)
+		}
 	}
 
-	return len(l.items), nil
+	return l.n, nil
 }
 
 func (s *Store) Get(key string) (string, bool, error) {
@@ -199,17 +200,14 @@ func (s *Store) Pop(key string, left bool) (string, bool, error) {
 		return "", false, nil
 	}
 
-	n := len(l.items)
 	var pop string
 	if left {
-		pop = l.items[0]
-		l.items = l.items[1:]
+		pop = l.popFront()
 	} else {
-		pop = l.items[n-1]
-		l.items = l.items[:n-1]
+		pop = l.popBack()
 	}
 
-	if n-1 == 0 {
+	if l.n == 0 {
 		delete(s.data, key)
 		delete(s.expires, key)
 	}
@@ -285,7 +283,8 @@ func (s *Store) Len(key string) (int, error) {
 	if err != nil || !exists {
 		return 0, err
 	}
-	return len(l.items), nil
+
+	return l.n, nil
 }
 
 func (s *Store) Range(key string, start, stop int) ([]string, error) {
@@ -297,25 +296,27 @@ func (s *Store) Range(key string, start, stop int) ([]string, error) {
 		return []string{}, err
 	}
 
-	n := len(l.items)
 	if start < 0 {
-		start += n
+		start += l.n
 		if start < 0 {
 			start = 0
 		}
 	}
 	if stop < 0 {
-		stop += n
+		stop += l.n
 	}
-	if stop >= n {
-		stop = n - 1
+	if stop >= l.n {
+		stop = l.n - 1
 	}
-	if start > stop || start >= n {
+	if start > stop || start >= l.n {
 		return []string{}, nil
 	}
 
-	res := make([]string, stop-start+1)
-	copy(res, l.items[start:stop+1])
+	len := stop - start + 1
+	res := make([]string, len)
+	for i := 0; i < len; i++ {
+		res[i] = l.buf[l.at(start+i)]
+	}
 	return res, nil
 }
 
@@ -332,4 +333,59 @@ func NewStoreWithClock(now func() time.Time) *Store {
 	s := NewStore()
 	s.now = now
 	return s
+}
+
+// gets index for the ith element
+func (l *list) at(i int) int {
+	return (l.head + i) % len(l.buf)
+}
+
+// doubles storage, recopies elements so the list starts at 0
+func (l *list) grow() {
+	nb := make([]string, max(8, 2*len(l.buf)))
+	for i := range l.n {
+		nb[i] = l.buf[l.at(i)]
+	}
+	l.buf = nb
+	l.head = 0
+}
+
+// pushes element to the back of the list
+func (l *list) pushBack(v string) {
+	if l.n == len(l.buf) {
+		l.grow()
+	}
+
+	l.buf[l.at(l.n)] = v
+	l.n++
+}
+
+// pushes element to the front of the list
+func (l *list) pushFront(v string) {
+	if l.n == len(l.buf) {
+		l.grow()
+	}
+
+	l.head--
+	if l.head < 0 {
+		l.head += len(l.buf)
+	}
+
+	l.buf[l.head] = v
+	l.n++
+}
+
+func (l *list) popFront() string {
+	popped := l.buf[l.head]
+	l.buf[l.head] = ""
+	l.n--
+	l.head = (l.head + 1) % len(l.buf)
+	return popped
+}
+
+func (l *list) popBack() string {
+	popped := l.buf[l.at(l.n-1)]
+	l.buf[l.at(l.n-1)] = ""
+	l.n--
+	return popped
 }
