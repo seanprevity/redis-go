@@ -283,7 +283,7 @@ func TestLoggedEntries(t *testing.T) {
 func TestReplayRestoresState(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.aof")
 
-	log, err := aof.Open(path)
+	log, err := aof.Open(path, aof.SyncNo)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestReplayRestoresState(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	log2, err := aof.Open(path)
+	log2, err := aof.Open(path, aof.SyncNo)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.aof")
 	start := time.UnixMilli(1_000_000)
 
-	log, err := aof.Open(path)
+	log, err := aof.Open(path, aof.SyncNo)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -380,7 +380,7 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 	// restart the server at the given time.
 	replayAt := func(now time.Time) *store.Store {
 		t.Helper()
-		l, err := aof.Open(path)
+		l, err := aof.Open(path, aof.SyncNo)
 		if err != nil {
 			t.Fatalf("reopen: %v", err)
 		}
@@ -404,7 +404,7 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 // replay loads the AOF at path into a new store (real clock).
 func replay(t *testing.T, path string) *store.Store {
 	t.Helper()
-	l, err := aof.Open(path)
+	l, err := aof.Open(path, aof.SyncNo)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -419,7 +419,7 @@ func replay(t *testing.T, path string) *store.Store {
 
 func TestLogOrderMatchesStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.aof")
-	log, err := aof.Open(path)
+	log, err := aof.Open(path, aof.SyncNo)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

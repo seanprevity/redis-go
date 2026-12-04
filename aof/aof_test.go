@@ -23,7 +23,7 @@ func cmd(parts ...string) resp.Value {
 // appendAndClose opens the AOF, appends cmds, and closes it (flushing to disk).
 func appendAndClose(t *testing.T, path string, cmds ...resp.Value) {
 	t.Helper()
-	a, err := Open(path)
+	a, err := Open(path, SyncNo)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -44,7 +44,7 @@ func appendAndClose(t *testing.T, path string, cmds ...resp.Value) {
 // loadAll opens the AOF at path and returns every command in it.
 func loadAll(t *testing.T, path string) []resp.Value {
 	t.Helper()
-	a, err := Open(path)
+	a, err := Open(path, SyncNo)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestCorruptFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, err := Open(path)
+	a, err := Open(path, SyncNo)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestTruncatedLastCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, err := Open(path)
+	a, err := Open(path, SyncNo)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -141,5 +141,63 @@ func TestTruncatedLastCommand(t *testing.T) {
 	}
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("err = %v; want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func TestEachPolicyRoundTrips(t *testing.T) {
+	policies := map[string]SyncPolicy{"always": SyncAlways, "everysec": SyncEverySec, "no": SyncNo}
+
+	for name, policy := range policies {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.aof")
+			a, err := Open(path, policy)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if err := a.Append([]string{"SET", "k", "v"}); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			if err := a.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			want := []resp.Value{cmd("SET", "k", "v")}
+			if got := loadAll(t, path); !reflect.DeepEqual(got, want) {
+				t.Errorf("loaded %+v; want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestCloseTwice(t *testing.T) {
+	a, err := Open(filepath.Join(t.TempDir(), "test.aof"), SyncEverySec)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestParsePolicy(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    SyncPolicy
+		wantErr bool
+	}{
+		{"always", SyncAlways, false},
+		{"everysec", SyncEverySec, false},
+		{"EVERYSEC", SyncEverySec, false},
+		{"no", SyncNo, false},
+		{"sometimes", 0, true},
+	}
+	for _, tt := range tests {
+		got, err := ParsePolicy(tt.in)
+		if (err != nil) != tt.wantErr || (!tt.wantErr && got != tt.want) {
+			t.Errorf("ParsePolicy(%q) = %v, %v; want %v, error=%v", tt.in, got, err, tt.want, tt.wantErr)
+		}
 	}
 }

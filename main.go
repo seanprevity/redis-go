@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -31,7 +32,8 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 				return
 			}
 			fmt.Printf("protocol error: %v\n", err)
-			resp.WriteError(conn, "ERR Protocol error")
+			resp.WriteError(writer, "ERR Protocol error")
+			writer.Flush()
 			return
 		}
 
@@ -43,9 +45,19 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 }
 
 func main() {
+	fsyncFlag := flag.String("appendfsync", "everysec", "AOF fsync policy: always, everysec, or no")
+	aofPath := flag.String("aof", "appendonly.aof", "path to the append-only file")
+	flag.Parse()
+
+	policy, err := aof.ParsePolicy(*fsyncFlag)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+
 	s := store.NewStore()
 
-	aofLog, err := aof.Open("appendonly.aof")
+	aofLog, err := aof.Open(*aofPath, policy)
 	if err != nil {
 		fmt.Println("open aof:", err)
 		return
@@ -75,7 +87,7 @@ func main() {
 		ln.Close()
 	}()
 
-	fmt.Println("listening on :6379")
+	fmt.Printf("listening on :6379 (appendfsync=%s)\n", *fsyncFlag)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
