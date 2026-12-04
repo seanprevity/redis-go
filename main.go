@@ -21,6 +21,7 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 	defer conn.Close()
 
 	reader := bufio.NewReader(conn)
+	writer := bufio.NewWriter(conn)
 
 	for {
 		v, err := resp.ReadValue(reader)
@@ -33,7 +34,11 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 			resp.WriteError(conn, "ERR Protocol error")
 			return
 		}
-		handleCommand(v, conn, s, log)
+
+		handleCommand(v, writer, s, log)
+		if err := writer.Flush(); err != nil {
+			return
+		}
 	}
 }
 

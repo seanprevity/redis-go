@@ -5,7 +5,9 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -268,7 +270,7 @@ func TestLoggedEntries(t *testing.T) {
 			run(s, tt.setup...)
 
 			name := strings.ToUpper(tt.cmd.Array[0].Str)
-			got := commandHandlers[name](tt.cmd.Array[1:], io.Discard, s)
+			got := commandHandlers[name].handler(tt.cmd.Array[1:], io.Discard, s)
 
 			if (got == nil) != (tt.want == nil) || !slices.Equal(got, tt.want) {
 				t.Errorf("logged %q; want %q", got, tt.want)
@@ -396,5 +398,46 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 	}
 	if got := run(replayAt(start.Add(6*time.Second)), cmd("GET", "k")); got != "$-1\r\n" {
 		t.Errorf("restart after 6s: GET = %q; want nil", got)
+	}
+}
+
+// replay loads the AOF at path into a new store (real clock).
+func replay(t *testing.T, path string) *store.Store {
+	t.Helper()
+	l, err := aof.Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer l.Close()
+
+	s := store.NewStore()
+	if err := l.Load(func(v resp.Value) { handleCommand(v, io.Discard, s, nil) }); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return s
+}
+
+func TestLogOrderMatchesStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	log, err := aof.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	s1 := store.NewStore()
+	var wg sync.WaitGroup
+	for i := range 200 {
+		wg.Go(func() {
+			handleCommand(cmd("RPUSH", "l", strconv.Itoa(i)), io.Discard, s1, log)
+		})
+	}
+	wg.Wait()
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	want := run(s1, cmd("LRANGE", "l", "0", "-1"))
+	if got := run(replay(t, path), cmd("LRANGE", "l", "0", "-1")); got != want {
+		t.Fatal("replayed list order differs from the live store")
 	}
 }

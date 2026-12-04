@@ -5,6 +5,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seanprevity/redis-go/aof"
@@ -12,23 +13,30 @@ import (
 	"github.com/seanprevity/redis-go/store"
 )
 
-var commandHandlers = map[string]func([]resp.Value, io.Writer, *store.Store) []string{
-	"PING":   handlePing,
-	"ECHO":   handleEcho,
-	"SET":    handleSet,
-	"GET":    handleGet,
-	"DEL":    handleDel,
-	"EXISTS": handleExists,
-	"INCR":   handleIncr,
-	"DECR":   handleDecr,
-	"TTL":    handleTTL,
-	"PTTL":   handlePTTL,
-	"LPUSH":  pushHandler("lpush", true),
-	"RPUSH":  pushHandler("rpush", false),
-	"LPOP":   popHandler("lpop", true),
-	"RPOP":   popHandler("rpop", false),
-	"LLEN":   handleLlen,
-	"LRANGE": handleLRange,
+type command struct {
+	handler func(args []resp.Value, w io.Writer, s *store.Store) []string
+	write   bool
+}
+
+var writeMu sync.Mutex
+
+var commandHandlers = map[string]command{
+	"PING":   {handlePing, false},
+	"ECHO":   {handleEcho, false},
+	"SET":    {handleSet, true},
+	"GET":    {handleGet, false},
+	"DEL":    {handleDel, true},
+	"EXISTS": {handleExists, false},
+	"INCR":   {handleIncr, true},
+	"DECR":   {handleDecr, true},
+	"TTL":    {handleTTL, false},
+	"PTTL":   {handlePTTL, false},
+	"LPUSH":  {pushHandler("lpush", true), true},
+	"RPUSH":  {pushHandler("rpush", false), true},
+	"LPOP":   {popHandler("lpop", true), true},
+	"RPOP":   {popHandler("rpop", false), true},
+	"LLEN":   {handleLlen, false},
+	"LRANGE": {handleLRange, false},
 }
 
 // converts command arguments to plain strings. Used for append to aof
@@ -336,13 +344,18 @@ func handleCommand(v resp.Value, w io.Writer, s *store.Store, log *aof.AOF) {
 	cmd := strings.ToUpper(v.Array[0].Str)
 	args := v.Array[1:]
 
-	handler, ok := commandHandlers[cmd]
+	c, ok := commandHandlers[cmd]
 	if !ok {
 		resp.WriteError(w, fmt.Sprintf("ERR unknown command '%s'", v.Array[0].Str))
 		return
 	}
 
-	if entry := handler(args, w, s); entry != nil && log != nil {
+	if c.write {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+	}
+
+	if entry := c.handler(args, w, s); entry != nil && log != nil {
 		if err := log.Append(entry); err != nil {
 			fmt.Printf("aof append failed: %v\n", err)
 		}
