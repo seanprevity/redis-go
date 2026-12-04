@@ -7,11 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seanprevity/redis-go/aof"
 	"github.com/seanprevity/redis-go/resp"
 	"github.com/seanprevity/redis-go/store"
 )
 
-var commandHandlers = map[string]func([]resp.Value, io.Writer, *store.Store){
+var commandHandlers = map[string]func([]resp.Value, io.Writer, *store.Store) []string{
 	"PING":   handlePing,
 	"ECHO":   handleEcho,
 	"SET":    handleSet,
@@ -30,7 +31,16 @@ var commandHandlers = map[string]func([]resp.Value, io.Writer, *store.Store){
 	"LRANGE": handleLRange,
 }
 
-func handlePing(args []resp.Value, w io.Writer, _ *store.Store) {
+// converts command arguments to plain strings. Used for append to aof
+func stringArgs(args []resp.Value) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = a.Str
+	}
+	return out
+}
+
+func handlePing(args []resp.Value, w io.Writer, _ *store.Store) []string {
 	switch len(args) {
 	case 0:
 		resp.WriteSimple(w, "PONG")
@@ -39,20 +49,22 @@ func handlePing(args []resp.Value, w io.Writer, _ *store.Store) {
 	default:
 		resp.WriteError(w, "ERR wrong number of arguments for 'ping' command")
 	}
+	return nil
 }
 
-func handleEcho(args []resp.Value, w io.Writer, _ *store.Store) {
+func handleEcho(args []resp.Value, w io.Writer, _ *store.Store) []string {
 	if len(args) != 1 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'echo' command")
-		return
+		return nil
 	}
 	resp.WriteBulk(w, args[0].Str)
+	return nil
 }
 
-func handleSet(args []resp.Value, w io.Writer, s *store.Store) {
+func handleSet(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) < 2 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'set' command")
-		return
+		return nil
 	}
 
 	key, value := args[0].Str, args[1].Str
@@ -66,18 +78,18 @@ func handleSet(args []resp.Value, w io.Writer, s *store.Store) {
 		case "EX", "PX":
 			if ttl != 0 || i+1 >= len(args) {
 				resp.WriteError(w, "ERR syntax error")
-				return
+				return nil
 			}
 
 			n, err := strconv.Atoi(args[i+1].Str)
 			if err != nil {
 				resp.WriteError(w, "ERR value is not an integer or out of range")
-				return
+				return nil
 			}
 
 			if n <= 0 {
 				resp.WriteError(w, "ERR invalid expire time in 'set' command")
-				return
+				return nil
 			}
 
 			unit := time.Second
@@ -89,37 +101,39 @@ func handleSet(args []resp.Value, w io.Writer, s *store.Store) {
 			i++
 		default:
 			resp.WriteError(w, "ERR syntax error")
-			return
+			return nil
 		}
 	}
 
 	s.Set(key, value, ttl)
 	resp.WriteSimple(w, "OK")
+	return append([]string{"SET"}, stringArgs(args)...)
 }
 
-func handleGet(args []resp.Value, w io.Writer, s *store.Store) {
+func handleGet(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) != 1 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'get' command")
-		return
+		return nil
 	}
 
 	val, ok, err := s.Get(args[0].Str)
 	if err != nil {
 		resp.WriteError(w, err.Error())
-		return
+		return nil
 	}
 	if !ok {
 		resp.WriteNull(w)
-		return
+		return nil
 	}
 
 	resp.WriteBulk(w, val)
+	return nil
 }
 
-func handleDel(args []resp.Value, w io.Writer, s *store.Store) {
+func handleDel(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) == 0 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'del' command")
-		return
+		return nil
 	}
 
 	count := 0
@@ -131,12 +145,16 @@ func handleDel(args []resp.Value, w io.Writer, s *store.Store) {
 	}
 
 	resp.WriteInteger(w, int64(count))
+	if count > 0 {
+		return append([]string{"DEL"}, stringArgs(args)...)
+	}
+	return nil
 }
 
-func handleExists(args []resp.Value, w io.Writer, s *store.Store) {
+func handleExists(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) == 0 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'exists' command")
-		return
+		return nil
 	}
 	exists := 0
 
@@ -147,34 +165,37 @@ func handleExists(args []resp.Value, w io.Writer, s *store.Store) {
 	}
 
 	resp.WriteInteger(w, int64(exists))
+	return nil
 }
 
-func handleIncr(args []resp.Value, w io.Writer, s *store.Store) {
+func handleIncr(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) != 1 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'incr' command")
-		return
+		return nil
 	}
 
 	val, err := s.IncrBy(args[0].Str, 1)
 	if err != nil {
 		resp.WriteError(w, err.Error())
-		return
+		return nil
 	}
 	resp.WriteInteger(w, val)
+	return append([]string{"INCR"}, stringArgs(args)...)
 }
 
-func handleDecr(args []resp.Value, w io.Writer, s *store.Store) {
+func handleDecr(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) != 1 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'decr' command")
-		return
+		return nil
 	}
 
 	val, err := s.IncrBy(args[0].Str, -1)
 	if err != nil {
 		resp.WriteError(w, err.Error())
-		return
+		return nil
 	}
 	resp.WriteInteger(w, val)
+	return append([]string{"DECR"}, stringArgs(args)...)
 }
 
 func writeTTL(w io.Writer, s *store.Store, key string, unit time.Duration) {
@@ -190,111 +211,113 @@ func writeTTL(w io.Writer, s *store.Store, key string, unit time.Duration) {
 	}
 }
 
-func handleTTL(args []resp.Value, w io.Writer, s *store.Store) {
+func handleTTL(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) != 1 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'ttl' command")
-		return
+		return nil
 	}
 	writeTTL(w, s, args[0].Str, time.Second)
+	return nil
 }
 
-func handlePTTL(args []resp.Value, w io.Writer, s *store.Store) {
+func handlePTTL(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) != 1 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'pttl' command")
-		return
+		return nil
 	}
 	writeTTL(w, s, args[0].Str, time.Millisecond)
+	return nil
 }
 
-func push(args []resp.Value, w io.Writer, s *store.Store, name string, left bool) {
+func push(args []resp.Value, w io.Writer, s *store.Store, name string, left bool) []string {
 	if len(args) < 2 {
 		resp.WriteError(w, "ERR wrong number of arguments for '"+name+"' command")
-		return
+		return nil
 	}
-	key, list := args[0].Str, args[1:]
-
-	values := make([]string, len(list))
-	for i, v := range list {
-		values[i] = v.Str
-	}
+	key := args[0].Str
+	values := stringArgs(args[1:])
 
 	n, err := s.Push(key, values, left)
 	if err != nil {
 		resp.WriteError(w, err.Error())
-		return
+		return nil
 	}
 	resp.WriteInteger(w, int64(n))
+	return append([]string{strings.ToUpper(name)}, stringArgs(args)...)
 }
 
-func pushHandler(name string, left bool) func([]resp.Value, io.Writer, *store.Store) {
-	return func(args []resp.Value, w io.Writer, s *store.Store) {
-		push(args, w, s, name, left)
+func pushHandler(name string, left bool) func([]resp.Value, io.Writer, *store.Store) []string {
+	return func(args []resp.Value, w io.Writer, s *store.Store) []string {
+		return push(args, w, s, name, left)
 	}
 }
 
-func pop(args []resp.Value, w io.Writer, s *store.Store, name string, left bool) {
+func pop(args []resp.Value, w io.Writer, s *store.Store, name string, left bool) []string {
 	if len(args) != 1 {
 		resp.WriteError(w, "ERR wrong number of arguments for '"+name+"' command")
-		return
+		return nil
 	}
 	str, exists, err := s.Pop(args[0].Str, left)
 	if err != nil {
 		resp.WriteError(w, err.Error())
-		return
+		return nil
 	}
 	if !exists {
 		resp.WriteNull(w)
-		return
+		return nil
 	}
 	resp.WriteBulk(w, str)
+	return append([]string{strings.ToUpper(name)}, stringArgs(args)...)
 }
 
-func popHandler(name string, left bool) func([]resp.Value, io.Writer, *store.Store) {
-	return func(args []resp.Value, w io.Writer, s *store.Store) {
-		pop(args, w, s, name, left)
+func popHandler(name string, left bool) func([]resp.Value, io.Writer, *store.Store) []string {
+	return func(args []resp.Value, w io.Writer, s *store.Store) []string {
+		return pop(args, w, s, name, left)
 	}
 }
 
-func handleLlen(args []resp.Value, w io.Writer, s *store.Store) {
+func handleLlen(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) != 1 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'llen' command")
-		return
+		return nil
 	}
 
 	n, err := s.Len(args[0].Str)
 	if err != nil {
 		resp.WriteError(w, err.Error())
-		return
+		return nil
 	}
 	resp.WriteInteger(w, int64(n))
+	return nil
 }
 
-func handleLRange(args []resp.Value, w io.Writer, s *store.Store) {
+func handleLRange(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if len(args) != 3 {
 		resp.WriteError(w, "ERR wrong number of arguments for 'lrange' command")
-		return
+		return nil
 	}
 
 	start, err := strconv.Atoi(args[1].Str)
 	if err != nil {
 		resp.WriteError(w, "ERR value is not an integer or out of range")
-		return
+		return nil
 	}
 	stop, err := strconv.Atoi(args[2].Str)
 	if err != nil {
 		resp.WriteError(w, "ERR value is not an integer or out of range")
-		return
+		return nil
 	}
 
 	list, err := s.Range(args[0].Str, start, stop)
 	if err != nil {
 		resp.WriteError(w, err.Error())
-		return
+		return nil
 	}
 	resp.WriteArray(w, list)
+	return nil
 }
 
-func handleCommand(v resp.Value, w io.Writer, s *store.Store) {
+func handleCommand(v resp.Value, w io.Writer, s *store.Store, log *aof.AOF) {
 	if v.Typ != '*' || len(v.Array) == 0 {
 		resp.WriteError(w, "ERR expected array of bulk strings")
 		return
@@ -303,9 +326,15 @@ func handleCommand(v resp.Value, w io.Writer, s *store.Store) {
 	cmd := strings.ToUpper(v.Array[0].Str)
 	args := v.Array[1:]
 
-	if handler, ok := commandHandlers[cmd]; ok {
-		handler(args, w, s)
-	} else {
+	handler, ok := commandHandlers[cmd]
+	if !ok {
 		resp.WriteError(w, fmt.Sprintf("ERR unknown command '%s'", v.Array[0].Str))
+		return
+	}
+
+	if entry := handler(args, w, s); entry != nil && log != nil {
+		if err := log.Append(entry); err != nil {
+			fmt.Printf("aof append failed: %v\n", err)
+		}
 	}
 }

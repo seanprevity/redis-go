@@ -2,9 +2,14 @@ package main
 
 import (
 	"bytes"
+	"io"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/seanprevity/redis-go/aof"
 	"github.com/seanprevity/redis-go/resp"
 	"github.com/seanprevity/redis-go/store"
 )
@@ -115,7 +120,7 @@ func TestCommandReplies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			handleCommand(tt.cmd, &buf, store.NewStore())
+			handleCommand(tt.cmd, &buf, store.NewStore(), nil)
 
 			if got := buf.String(); got != tt.want {
 				t.Errorf("reply = %q; want %q", got, tt.want)
@@ -129,7 +134,7 @@ func run(s *store.Store, cmds ...resp.Value) string {
 	var buf bytes.Buffer
 	for _, c := range cmds {
 		buf.Reset()
-		handleCommand(c, &buf, s)
+		handleCommand(c, &buf, s, nil)
 	}
 	return buf.String()
 }
@@ -217,7 +222,7 @@ func TestSetExpiryUnits(t *testing.T) {
 			s := store.NewStoreWithClock(func() time.Time { return current })
 
 			var buf bytes.Buffer
-			handleCommand(cmd(tt.args...), &buf, s)
+			handleCommand(cmd(tt.args...), &buf, s, nil)
 
 			current = start.Add(tt.stillAlive)
 			if _, ok, _ := s.Get("k"); !ok {
@@ -229,5 +234,98 @@ func TestSetExpiryUnits(t *testing.T) {
 				t.Fatalf("key still exists after %v; should be gone", tt.goneAfter)
 			}
 		})
+	}
+}
+
+// checks what each handler returns for the AOF.
+func TestLoggedEntries(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup []resp.Value
+		cmd   resp.Value
+		want  []string
+	}{
+		// logged
+		{"set", nil, cmd("SET", "k", "v"), []string{"SET", "k", "v"}},
+		{"lowercase logged uppercase", nil, cmd("set", "k", "v"), []string{"SET", "k", "v"}},
+		{"incr", nil, cmd("INCR", "n"), []string{"INCR", "n"}},
+		{"lpush", nil, cmd("lpush", "l", "a", "b"), []string{"LPUSH", "l", "a", "b"}},
+		{"del existing", []resp.Value{cmd("SET", "k", "v")}, cmd("DEL", "k"), []string{"DEL", "k"}},
+		{"lpop existing", []resp.Value{cmd("RPUSH", "l", "a")}, cmd("LPOP", "l"), []string{"LPOP", "l"}},
+
+		// not logged
+		{"get", nil, cmd("GET", "k"), nil},
+		{"set syntax error", nil, cmd("SET", "k", "v", "FOO"), nil},
+		{"incr wrong type", []resp.Value{cmd("RPUSH", "l", "a")}, cmd("INCR", "l"), nil},
+		{"del missing key", nil, cmd("DEL", "k"), nil},
+		{"lpop missing key", nil, cmd("LPOP", "l"), nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := store.NewStore()
+			run(s, tt.setup...)
+
+			name := strings.ToUpper(tt.cmd.Array[0].Str)
+			got := commandHandlers[name](tt.cmd.Array[1:], io.Discard, s)
+
+			if (got == nil) != (tt.want == nil) || !slices.Equal(got, tt.want) {
+				t.Errorf("logged %q; want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// run commands with an AOF, then replay into a fresh store.
+func TestReplayRestoresState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+
+	log, err := aof.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	s1 := store.NewStore()
+	for _, c := range []resp.Value{
+		cmd("SET", "k", "v"),
+		cmd("RPUSH", "l", "a", "b"),
+		cmd("INCR", "n"),
+		cmd("INCR", "n"),
+		cmd("SET", "gone", "x"),
+		cmd("DEL", "gone"),
+		cmd("LPOP", "l"),
+		cmd("GET", "k"),
+	} {
+		handleCommand(c, io.Discard, s1, log)
+	}
+
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	log2, err := aof.Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer log2.Close()
+
+	s2 := store.NewStore()
+	if err := log2.Load(func(v resp.Value) { handleCommand(v, io.Discard, s2, nil) }); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	checks := []struct {
+		cmd  resp.Value
+		want string
+	}{
+		{cmd("GET", "k"), "$1\r\nv\r\n"},
+		{cmd("LRANGE", "l", "0", "-1"), "*1\r\n$1\r\nb\r\n"},
+		{cmd("GET", "n"), "$1\r\n2\r\n"},
+		{cmd("EXISTS", "gone"), ":0\r\n"},
+	}
+	for _, c := range checks {
+		if got := run(s2, c.cmd); got != c.want {
+			t.Errorf("%v after replay = %q; want %q", c.cmd.Array[0].Str, got, c.want)
+		}
 	}
 }

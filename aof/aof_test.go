@@ -28,7 +28,11 @@ func appendAndClose(t *testing.T, path string, cmds ...resp.Value) {
 		t.Fatalf("Open: %v", err)
 	}
 	for _, c := range cmds {
-		if err := a.Append(c); err != nil {
+		words := make([]string, len(c.Array))
+		for i, item := range c.Array {
+			words[i] = item.Str
+		}
+		if err := a.Append(words); err != nil {
 			t.Fatalf("Append: %v", err)
 		}
 	}

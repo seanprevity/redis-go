@@ -30,15 +30,14 @@ func Open(path string) (*AOF, error) {
 	}, nil
 }
 
-func (a *AOF) Append(cmd resp.Value) error {
-	cmdStrings := make([]string, len(cmd.Array))
-	for i, item := range cmd.Array {
-		cmdStrings[i] = item.Str
-	}
-
+func (a *AOF) Append(cmd []string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return resp.WriteArray(a.writer, cmdStrings)
+
+	if err := resp.WriteArray(a.writer, cmd); err != nil {
+		return err
+	}
+	return a.writer.Flush()
 }
 
 func (a *AOF) Load(apply func(resp.Value)) error {
@@ -57,11 +56,14 @@ func (a *AOF) Load(apply func(resp.Value)) error {
 		if err != nil {
 			return err
 		}
-		apply(v) // will be handleCommand(v, io.Discard, s)
+		apply(v)
 	}
 }
 
 func (a *AOF) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	flushErr := a.writer.Flush()
 	closeErr := a.file.Close()
 	return errors.Join(flushErr, closeErr)
