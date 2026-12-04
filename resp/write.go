@@ -34,3 +34,20 @@ func WriteInteger(w io.Writer, n int64) error {
 	_, err := fmt.Fprintf(w, ":%d\r\n", n)
 	return err
 }
+
+// writes an array of bulk strings with the * header
+func WriteArray(w io.Writer, items []string) error {
+	_, err := fmt.Fprintf(w, "*%d\r\n", len(items))
+	if err != nil {
+		return err
+	}
+
+	for _, s := range items {
+		err := WriteBulk(w, s)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}

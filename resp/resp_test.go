@@ -218,6 +218,18 @@ func TestWriteRoundTrip(t *testing.T) {
 			wantBytes: "$0\r\n\r\n",
 			want:      Value{Typ: '$', Str: ""},
 		},
+		{
+			name:      "array",
+			write:     func(w io.Writer) error { return WriteArray(w, []string{"a", "bb"}) },
+			wantBytes: "*2\r\n$1\r\na\r\n$2\r\nbb\r\n",
+			want:      Value{Typ: '*', Array: []Value{{Typ: '$', Str: "a"}, {Typ: '$', Str: "bb"}}},
+		},
+		{
+			name:      "empty array",
+			write:     func(w io.Writer) error { return WriteArray(w, nil) },
+			wantBytes: "*0\r\n",
+			want:      Value{Typ: '*', Array: []Value{}},
+		},
 	}
 
 	for _, tt := range tests {

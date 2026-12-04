@@ -89,6 +89,27 @@ func TestCommandReplies(t *testing.T) {
 		// EXISTS
 		{"exists missing key", cmd("EXISTS", "nope"), ":0\r\n"},
 		{"exists no args", cmd("EXISTS"), wrongArgs("exists")},
+
+		// PUSH
+		{"lpush no values", cmd("LPUSH", "k"), wrongArgs("lpush")},
+		{"rpush no values", cmd("RPUSH", "k"), wrongArgs("rpush")},
+		{"rpush new key", cmd("RPUSH", "l", "a", "b"), ":2\r\n"},
+
+		// POP
+		{"lpop no args", cmd("LPOP"), wrongArgs("lpop")},
+		{"rpop no args", cmd("RPOP"), wrongArgs("rpop")},
+		{"lpop missing key", cmd("LPOP", "nope"), "$-1\r\n"},
+		{"rpop missing key", cmd("RPOP", "nope"), "$-1\r\n"},
+
+		// LLEN
+		{"llen no args", cmd("LLEN"), wrongArgs("llen")},
+		{"llen missing key", cmd("LLEN", "nope"), ":0\r\n"},
+
+		// LRANGE
+		{"lrange too few args", cmd("LRANGE", "k", "0"), wrongArgs("lrange")},
+		{"lrange non-integer start", cmd("LRANGE", "k", "a", "1"), notIntErr},
+		{"lrange non-integer stop", cmd("LRANGE", "k", "0", "b"), notIntErr},
+		{"lrange missing key", cmd("LRANGE", "nope", "0", "-1"), "*0\r\n"},
 	}
 
 	for _, tt := range tests {
@@ -114,20 +135,59 @@ func run(s *store.Store, cmds ...resp.Value) string {
 }
 
 func TestCommandSequences(t *testing.T) {
+	const wrongType = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
 	tests := []struct {
 		name string
 		cmds []resp.Value
 		want string
 	}{
+		// GET
 		{"get after set", []resp.Value{cmd("SET", "k", "v"), cmd("GET", "k")}, "$1\r\nv\r\n"},
+		{"get after del", []resp.Value{cmd("SET", "k", "v"), cmd("DEL", "k"), cmd("GET", "k")}, "$-1\r\n"},
+		{"get on list", []resp.Value{cmd("RPUSH", "l", "a"), cmd("GET", "l")}, wrongType},
+
+		// SET
+		{"set replaces list", []resp.Value{cmd("RPUSH", "l", "a"), cmd("SET", "l", "v"), cmd("GET", "l")}, "$1\r\nv\r\n"},
+
+		// INCR
 		{"incr existing", []resp.Value{cmd("SET", "n", "5"), cmd("INCR", "n")}, ":6\r\n"},
 		{"incr non-integer", []resp.Value{cmd("SET", "k", "abc"), cmd("INCR", "k")},
 			"-ERR value is not an integer or out of range\r\n"},
+		{"incr on list", []resp.Value{cmd("RPUSH", "l", "a"), cmd("INCR", "l")}, wrongType},
+
+		// DEL
 		{"del counts existing only", []resp.Value{cmd("SET", "a", "1"), cmd("SET", "b", "2"), cmd("DEL", "a", "b", "c")}, ":2\r\n"},
-		{"get after del", []resp.Value{cmd("SET", "k", "v"), cmd("DEL", "k"), cmd("GET", "k")}, "$-1\r\n"},
+		{"del on list", []resp.Value{cmd("RPUSH", "l", "a", "b"), cmd("DEL", "l")}, ":1\r\n"},
+
+		// EXISTS
 		{"exists counts duplicates", []resp.Value{cmd("SET", "a", "1"), cmd("EXISTS", "a", "a", "b")}, ":2\r\n"},
+		{"exists on list", []resp.Value{cmd("RPUSH", "l", "a"), cmd("EXISTS", "l")}, ":1\r\n"},
+
+		// TTL
 		{"ttl without expiry", []resp.Value{cmd("SET", "k", "v"), cmd("TTL", "k")}, ":-1\r\n"},
 		{"ttl with expiry", []resp.Value{cmd("SET", "k", "v", "EX", "100"), cmd("TTL", "k")}, ":100\r\n"},
+
+		// PUSH
+		{"push returns total length", []resp.Value{cmd("RPUSH", "l", "a"), cmd("LPUSH", "l", "b", "c")}, ":3\r\n"},
+		{"lpush reverses order", []resp.Value{cmd("LPUSH", "l", "a", "b", "c"), cmd("LRANGE", "l", "0", "-1")},
+			"*3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n"},
+		{"lpush on string", []resp.Value{cmd("SET", "k", "v"), cmd("LPUSH", "k", "x")}, wrongType},
+
+		// POP
+		{"lpop", []resp.Value{cmd("RPUSH", "l", "a", "b"), cmd("LPOP", "l")}, "$1\r\na\r\n"},
+		{"rpop", []resp.Value{cmd("RPUSH", "l", "a", "b"), cmd("RPOP", "l")}, "$1\r\nb\r\n"},
+		{"pop last element deletes key", []resp.Value{cmd("RPUSH", "l", "a"), cmd("LPOP", "l"), cmd("EXISTS", "l")}, ":0\r\n"},
+
+		// LLEN
+		{"llen", []resp.Value{cmd("RPUSH", "l", "a", "b", "c"), cmd("LLEN", "l")}, ":3\r\n"},
+		{"llen on string", []resp.Value{cmd("SET", "k", "v"), cmd("LLEN", "k")}, wrongType},
+
+		// LRANGE
+		{"rpush then lrange", []resp.Value{cmd("RPUSH", "l", "a", "b", "c"), cmd("LRANGE", "l", "0", "-1")},
+			"*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"},
+		{"lrange clamps indexes", []resp.Value{cmd("RPUSH", "l", "a", "b", "c"), cmd("LRANGE", "l", "-2", "100")},
+			"*2\r\n$1\r\nb\r\n$1\r\nc\r\n"},
+		{"lrange on string", []resp.Value{cmd("SET", "k", "v"), cmd("LRANGE", "k", "0", "-1")}, wrongType},
 	}
 
 	for _, tt := range tests {
