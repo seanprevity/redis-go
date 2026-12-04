@@ -25,7 +25,7 @@ func mustGet(t *testing.T, s *Store, key string) (string, bool) {
 
 func TestSetThenGet(t *testing.T) {
 	s := NewStore()
-	s.Set("name", "sean", 0)
+	s.Set("name", "sean", Expiry{})
 
 	got, ok := mustGet(t, s, "name")
 	if !ok || got != "sean" {
@@ -44,8 +44,8 @@ func TestMissingKey(t *testing.T) {
 
 func TestKeyOverwrite(t *testing.T) {
 	s := NewStore()
-	s.Set("name", "sean", 0)
-	s.Set("name", "shohan", 0)
+	s.Set("name", "sean", Expiry{})
+	s.Set("name", "shohan", Expiry{})
 
 	got, ok := mustGet(t, s, "name")
 	if !ok || got != "shohan" {
@@ -55,7 +55,7 @@ func TestKeyOverwrite(t *testing.T) {
 
 func TestEmptyKeys(t *testing.T) {
 	s := NewStore()
-	s.Set("k", "", 0)
+	s.Set("k", "", Expiry{})
 
 	got, ok := mustGet(t, s, "k")
 	if !ok || got != "" {
@@ -65,8 +65,8 @@ func TestEmptyKeys(t *testing.T) {
 
 func TestSetSeparateKeys(t *testing.T) {
 	s := NewStore()
-	s.Set("a", "val1", 0)
-	s.Set("b", "val2", 0)
+	s.Set("a", "val1", Expiry{})
+	s.Set("b", "val2", Expiry{})
 
 	if got, ok := mustGet(t, s, "a"); got != "val1" || !ok {
 		t.Fatalf(`Get("a") = %q, %v; want "val1", true`, got, ok)
@@ -84,7 +84,7 @@ func TestConcurrentAccess(t *testing.T) {
 	for i := range 100 {
 		wg.Go(func() {
 			key := fmt.Sprintf("key%d", i)
-			s.Set(key, "v", 0)
+			s.Set(key, "v", Expiry{})
 			s.Get(key)
 		})
 	}
@@ -101,7 +101,7 @@ func TestConcurrentAccess(t *testing.T) {
 func TestExpiredKey(t *testing.T) {
 	current := time.Now()
 	s := NewStoreWithClock(func() time.Time { return current })
-	s.Set("temp", "v", 10*time.Millisecond)
+	s.Set("temp", "v", Expiry{TTL: 10 * time.Millisecond})
 
 	current = current.Add(11 * time.Millisecond)
 	if got, ok := mustGet(t, s, "temp"); ok {
@@ -111,7 +111,7 @@ func TestExpiredKey(t *testing.T) {
 
 func TestNotYetExpired(t *testing.T) {
 	s := NewStore()
-	s.Set("temp", "v", time.Hour)
+	s.Set("temp", "v", Expiry{TTL: time.Hour})
 
 	if got, ok := mustGet(t, s, "temp"); !ok || got != "v" {
 		t.Fatalf(`Get("temp") = %q, %v; want "v", true`, got, ok)
@@ -121,8 +121,8 @@ func TestNotYetExpired(t *testing.T) {
 func TestSetClearsExpiry(t *testing.T) {
 	current := time.Now()
 	s := NewStoreWithClock(func() time.Time { return current })
-	s.Set("k", "old", 10*time.Millisecond)
-	s.Set("k", "new", 0)
+	s.Set("k", "old", Expiry{TTL: 10 * time.Millisecond})
+	s.Set("k", "new", Expiry{})
 
 	current = current.Add(20 * time.Millisecond)
 	if got, ok := mustGet(t, s, "k"); !ok || got != "new" {
@@ -133,7 +133,7 @@ func TestSetClearsExpiry(t *testing.T) {
 func TestConcurrentExpiredGet(t *testing.T) {
 	current := time.Now()
 	s := NewStoreWithClock(func() time.Time { return current })
-	s.Set("temp", "v", time.Millisecond)
+	s.Set("temp", "v", Expiry{TTL: time.Millisecond})
 
 	current = current.Add(5 * time.Millisecond)
 
@@ -151,7 +151,7 @@ func TestConcurrentExpiredGet(t *testing.T) {
 func TestDeleteExpired(t *testing.T) {
 	current := time.Now()
 	s := NewStoreWithClock(func() time.Time { return current })
-	s.Set("temp", "v", 500*time.Millisecond)
+	s.Set("temp", "v", Expiry{TTL: 500 * time.Millisecond})
 
 	s.deleteExpired()
 	if got, ok := mustGet(t, s, "temp"); !ok || got != "v" {
@@ -171,7 +171,7 @@ func TestDeleteMultipleExpired(t *testing.T) {
 	s := NewStoreWithClock(func() time.Time { return current })
 
 	for i := range 100 {
-		s.Set(fmt.Sprintf("temp%d", i), "v", 500*time.Millisecond)
+		s.Set(fmt.Sprintf("temp%d", i), "v", Expiry{TTL: 500 * time.Millisecond})
 	}
 
 	current = current.Add(501 * time.Millisecond)
@@ -187,7 +187,7 @@ func TestDeleteMultipleExpired(t *testing.T) {
 func TestDeleteNoExpiration(t *testing.T) {
 	current := time.Now()
 	s := NewStoreWithClock(func() time.Time { return current })
-	s.Set("temp", "v", 0)
+	s.Set("temp", "v", Expiry{})
 
 	current = current.Add(500 * time.Hour)
 	s.deleteExpired()
@@ -211,7 +211,7 @@ func assertConsistent(t *testing.T, s *Store) {
 func TestLazyDeleteCleansBothMaps(t *testing.T) {
 	current := time.Now()
 	s := NewStoreWithClock(func() time.Time { return current })
-	s.Set("temp", "v", 10*time.Second)
+	s.Set("temp", "v", Expiry{TTL: 10 * time.Second})
 
 	current = current.Add(11 * time.Second)
 	s.Get("temp")
@@ -224,7 +224,7 @@ func TestLazyDeleteCleansBothMaps(t *testing.T) {
 
 func TestRemove(t *testing.T) {
 	s := NewStore()
-	s.Set("temp", "v", time.Hour)
+	s.Set("temp", "v", Expiry{TTL: time.Hour})
 
 	removedTrue := s.Remove("temp")
 	if !removedTrue {
@@ -245,7 +245,7 @@ func TestRemove(t *testing.T) {
 
 	current := time.Now()
 	s2 := NewStoreWithClock(func() time.Time { return current })
-	s2.Set("old", "v", time.Second)
+	s2.Set("old", "v", Expiry{TTL: time.Second})
 
 	current = current.Add(2 * time.Second)
 	if s2.Remove("old") {
@@ -262,9 +262,9 @@ func TestDeleteExpiredMixed(t *testing.T) {
 	s := NewStoreWithClock(func() time.Time { return current })
 
 	for i := range 50 {
-		s.Set(fmt.Sprintf("short%d", i), "v", time.Second)
-		s.Set(fmt.Sprintf("long%d", i), "v", time.Hour)
-		s.Set(fmt.Sprintf("forever%d", i), "v", 0)
+		s.Set(fmt.Sprintf("short%d", i), "v", Expiry{TTL: time.Second})
+		s.Set(fmt.Sprintf("long%d", i), "v", Expiry{TTL: time.Hour})
+		s.Set(fmt.Sprintf("forever%d", i), "v", Expiry{})
 	}
 
 	current = current.Add(2 * time.Second)
@@ -283,7 +283,7 @@ func TestDeleteExpiredMixed(t *testing.T) {
 
 func TestStartExpiry(t *testing.T) {
 	s := NewStore()
-	s.Set("temp", "v", 50*time.Millisecond)
+	s.Set("temp", "v", Expiry{TTL: 50 * time.Millisecond})
 	s.StartExpiry(10 * time.Millisecond)
 	defer s.Close()
 
@@ -328,7 +328,7 @@ func TestIncrBy(t *testing.T) {
 
 func TestIncrByNotInteger(t *testing.T) {
 	s := NewStore()
-	s.Set("k", "abc", 0)
+	s.Set("k", "abc", Expiry{})
 
 	if _, err := s.IncrBy("k", 1); !errors.Is(err, ErrNotInteger) {
 		t.Fatalf("err = %v; want ErrNotInteger", err)
@@ -340,8 +340,8 @@ func TestIncrByNotInteger(t *testing.T) {
 
 func TestIncrByOverflow(t *testing.T) {
 	s := NewStore()
-	s.Set("max", strconv.FormatInt(math.MaxInt64, 10), 0)
-	s.Set("min", strconv.FormatInt(math.MinInt64, 10), 0)
+	s.Set("max", strconv.FormatInt(math.MaxInt64, 10), Expiry{})
+	s.Set("min", strconv.FormatInt(math.MinInt64, 10), Expiry{})
 
 	if _, err := s.IncrBy("max", 1); !errors.Is(err, ErrOverflow) {
 		t.Fatalf("MaxInt64+1: err = %v; want ErrOverflow", err)
@@ -354,7 +354,7 @@ func TestIncrByOverflow(t *testing.T) {
 func TestIncrByKeepsTTL(t *testing.T) {
 	current := time.Now()
 	s := NewStoreWithClock(func() time.Time { return current })
-	s.Set("n", "5", 10*time.Second)
+	s.Set("n", "5", Expiry{TTL: 10 * time.Second})
 	s.IncrBy("n", 1)
 
 	if rem, hasTTL, _ := s.TTL("n"); !hasTTL || rem != 10*time.Second {
@@ -378,9 +378,9 @@ func TestConcurrentIncrBy(t *testing.T) {
 func TestTTL(t *testing.T) {
 	current := time.Now()
 	s := NewStoreWithClock(func() time.Time { return current })
-	s.Set("forever", "v", 0)
-	s.Set("temp", "v", 10*time.Second)
-	s.Set("gone", "v", time.Second)
+	s.Set("forever", "v", Expiry{})
+	s.Set("temp", "v", Expiry{TTL: 10 * time.Second})
+	s.Set("gone", "v", Expiry{TTL: time.Second})
 	current = current.Add(4 * time.Second)
 
 	if _, _, exists := s.TTL("missing"); exists {
@@ -455,7 +455,7 @@ func TestPushExistingList(t *testing.T) {
 
 func TestPushWrongType(t *testing.T) {
 	s := NewStore()
-	s.Set("s", "v", 0)
+	s.Set("s", "v", Expiry{})
 
 	if _, err := s.Push("s", []string{"x"}, true); !errors.Is(err, ErrWrongType) {
 		t.Fatalf("err = %v; want ErrWrongType", err)
@@ -495,7 +495,7 @@ func TestPopMissingAndWrongType(t *testing.T) {
 		t.Errorf("Pop(missing) = %v, %v; want false, nil", ok, err)
 	}
 
-	s.Set("s", "v", 0)
+	s.Set("s", "v", Expiry{})
 	if _, _, err := s.Pop("s", true); !errors.Is(err, ErrWrongType) {
 		t.Errorf("Pop(string key): err = %v; want ErrWrongType", err)
 	}
@@ -513,7 +513,7 @@ func TestLen(t *testing.T) {
 		t.Errorf("Len(l) = %d, %v; want 3, nil", n, err)
 	}
 
-	s.Set("s", "v", 0)
+	s.Set("s", "v", Expiry{})
 	if _, err := s.Len("s"); !errors.Is(err, ErrWrongType) {
 		t.Errorf("Len(string key): err = %v; want ErrWrongType", err)
 	}
@@ -560,7 +560,7 @@ func TestRangeMissingAndWrongType(t *testing.T) {
 		t.Errorf("Range(missing) = %v, %v; want empty, nil", got, err)
 	}
 
-	s.Set("s", "v", 0)
+	s.Set("s", "v", Expiry{})
 	if _, err := s.Range("s", 0, -1); !errors.Is(err, ErrWrongType) {
 		t.Errorf("Range(string key): err = %v; want ErrWrongType", err)
 	}
@@ -581,7 +581,7 @@ func TestRangeReturnsCopy(t *testing.T) {
 func TestSetReplacesList(t *testing.T) {
 	s := NewStore()
 	s.Push("k", []string{"a"}, false)
-	s.Set("k", "v", 0)
+	s.Set("k", "v", Expiry{})
 
 	if got, ok := mustGet(t, s, "k"); !ok || got != "v" {
 		t.Errorf("Get after SET = %q, %v; want \"v\", true", got, ok)
@@ -604,4 +604,31 @@ func TestConcurrentPush(t *testing.T) {
 	if n, err := s.Len("l"); n != 100 || err != nil {
 		t.Fatalf("Len after 100 concurrent pushes = %d, %v; want 100, nil", n, err)
 	}
+}
+
+func TestSetReturnsExpireAt(t *testing.T) {
+	start := time.UnixMilli(1_000_000)
+	s := NewStoreWithClock(func() time.Time { return start })
+
+	if got := s.Set("a", "v", Expiry{}); !got.IsZero() {
+		t.Errorf("no expiry: got %v; want zero time", got)
+	}
+	if got, want := s.Set("b", "v", Expiry{TTL: 10 * time.Second}), start.Add(10*time.Second); !got.Equal(want) {
+		t.Errorf("TTL: got %v; want %v", got, want)
+	}
+	at := start.Add(time.Hour)
+	if got := s.Set("c", "v", Expiry{At: at}); !got.Equal(at) {
+		t.Errorf("At: got %v; want %v", got, at)
+	}
+}
+
+func TestSetAtInPast(t *testing.T) {
+	start := time.UnixMilli(1_000_000)
+	s := NewStoreWithClock(func() time.Time { return start })
+	s.Set("k", "v", Expiry{At: start.Add(-time.Second)})
+
+	if _, ok := mustGet(t, s, "k"); ok {
+		t.Error("key with a past expiry time is still readable")
+	}
+	assertConsistent(t, s)
 }

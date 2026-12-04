@@ -205,6 +205,7 @@ func TestCommandSequences(t *testing.T) {
 }
 
 func TestSetExpiryUnits(t *testing.T) {
+	start := time.UnixMilli(1_000_000)
 	tests := []struct {
 		name       string
 		args       []string
@@ -213,16 +214,16 @@ func TestSetExpiryUnits(t *testing.T) {
 	}{
 		{"EX is seconds", []string{"SET", "k", "v", "EX", "10"}, 9 * time.Second, 11 * time.Second},
 		{"PX is milliseconds", []string{"SET", "k", "v", "PX", "500"}, 499 * time.Millisecond, 501 * time.Millisecond},
+		{"EXAT is unix seconds", []string{"SET", "k", "v", "EXAT", "1010"}, 9 * time.Second, 11 * time.Second},
+		{"PXAT is unix milliseconds", []string{"SET", "k", "v", "PXAT", "1000500"}, 499 * time.Millisecond, 501 * time.Millisecond},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			start := time.Now()
 			current := start
 			s := store.NewStoreWithClock(func() time.Time { return current })
 
-			var buf bytes.Buffer
-			handleCommand(cmd(tt.args...), &buf, s, nil)
+			handleCommand(cmd(tt.args...), io.Discard, s, nil)
 
 			current = start.Add(tt.stillAlive)
 			if _, ok, _ := s.Get("k"); !ok {
@@ -327,5 +328,73 @@ func TestReplayRestoresState(t *testing.T) {
 		if got := run(s2, c.cmd); got != c.want {
 			t.Errorf("%v after replay = %q; want %q", c.cmd.Array[0].Str, got, c.want)
 		}
+	}
+}
+
+// every expiry in the logs should be PXAT
+func TestSetLogsAbsoluteExpiry(t *testing.T) {
+	start := time.UnixMilli(1_000_000)
+
+	tests := []struct {
+		name string
+		cmd  resp.Value
+		want []string
+	}{
+		{"no expiry", cmd("SET", "k", "v"), []string{"SET", "k", "v"}},
+		{"EX", cmd("SET", "k", "v", "EX", "10"), []string{"SET", "k", "v", "PXAT", "1010000"}},
+		{"PX", cmd("SET", "k", "v", "PX", "500"), []string{"SET", "k", "v", "PXAT", "1000500"}},
+		{"EXAT", cmd("SET", "k", "v", "EXAT", "2000"), []string{"SET", "k", "v", "PXAT", "2000000"}},
+		{"PXAT", cmd("SET", "k", "v", "PXAT", "1234567"), []string{"SET", "k", "v", "PXAT", "1234567"}},
+		{"lowercase option", cmd("set", "k", "v", "ex", "1"), []string{"SET", "k", "v", "PXAT", "1001000"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := store.NewStoreWithClock(func() time.Time { return start })
+			got := handleSet(tt.cmd.Array[1:], io.Discard, s)
+
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("logged %q; want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReplayKeepsOriginalExpiry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	start := time.UnixMilli(1_000_000)
+
+	log, err := aof.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	s1 := store.NewStoreWithClock(func() time.Time { return start })
+	handleCommand(cmd("SET", "k", "v", "PX", "5000"), io.Discard, s1, log)
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// restart the server at the given time.
+	replayAt := func(now time.Time) *store.Store {
+		t.Helper()
+		l, err := aof.Open(path)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer l.Close()
+
+		s := store.NewStoreWithClock(func() time.Time { return now })
+		if err := l.Load(func(v resp.Value) { handleCommand(v, io.Discard, s, nil) }); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		return s
+	}
+
+	if got := run(replayAt(start.Add(4*time.Second)), cmd("PTTL", "k")); got != ":1000\r\n" {
+		t.Errorf("restart after 4s: PTTL = %q; want \":1000\\r\\n\"", got)
+	}
+	if got := run(replayAt(start.Add(6*time.Second)), cmd("GET", "k")); got != "$-1\r\n" {
+		t.Errorf("restart after 6s: GET = %q; want nil", got)
 	}
 }

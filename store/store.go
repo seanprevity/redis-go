@@ -21,23 +21,33 @@ type list struct {
 	items []string
 }
 
+type Expiry struct {
+	TTL time.Duration // time from now that it expires
+	At  time.Time     // unix timestamp when it expires
+}
+
 var (
 	ErrNotInteger = errors.New("ERR value is not an integer or out of range")
 	ErrOverflow   = errors.New("ERR increment or decrement would overflow")
 	ErrWrongType  = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 )
 
-func (s *Store) Set(key, value string, ttl time.Duration) {
+func (s *Store) Set(key, value string, exp Expiry) time.Time {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if ttl > 0 {
-		s.expires[key] = s.now().Add(ttl)
-	} else {
-		delete(s.expires, key)
+	expireAt := exp.At
+	if exp.TTL > 0 {
+		expireAt = s.now().Add(exp.TTL)
 	}
 
+	if expireAt.IsZero() {
+		delete(s.expires, key)
+	} else {
+		s.expires[key] = expireAt
+	}
 	s.data[key] = value
+	return expireAt
 }
 
 func (s *Store) Push(key string, values []string, left bool) (int, error) {

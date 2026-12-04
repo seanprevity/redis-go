@@ -68,36 +68,40 @@ func handleSet(args []resp.Value, w io.Writer, s *store.Store) []string {
 	}
 
 	key, value := args[0].Str, args[1].Str
-	var ttl time.Duration // defaults to zero which is no expiration
+	var exp store.Expiry
+	hasExpiry := false
 
 	// loop through all args and ensure they are valid, update TTL as you move
 	for i := 2; i < len(args); i++ {
 		opt := strings.ToUpper(args[i].Str)
 
 		switch opt {
-		case "EX", "PX":
-			if ttl != 0 || i+1 >= len(args) {
+		case "EX", "PX", "EXAT", "PXAT":
+			if hasExpiry || i+1 >= len(args) { // a second expiry option, or a missing number
 				resp.WriteError(w, "ERR syntax error")
 				return nil
 			}
-
-			n, err := strconv.Atoi(args[i+1].Str)
+			n, err := strconv.ParseInt(args[i+1].Str, 10, 64)
 			if err != nil {
 				resp.WriteError(w, "ERR value is not an integer or out of range")
 				return nil
 			}
-
 			if n <= 0 {
 				resp.WriteError(w, "ERR invalid expire time in 'set' command")
 				return nil
 			}
 
-			unit := time.Second
-			if opt == "PX" {
-				unit = time.Millisecond
+			switch opt {
+			case "EX":
+				exp.TTL = time.Duration(n) * time.Second
+			case "PX":
+				exp.TTL = time.Duration(n) * time.Millisecond
+			case "EXAT":
+				exp.At = time.Unix(n, 0)
+			case "PXAT":
+				exp.At = time.UnixMilli(n)
 			}
-
-			ttl = time.Duration(n) * unit
+			hasExpiry = true
 			i++
 		default:
 			resp.WriteError(w, "ERR syntax error")
@@ -105,9 +109,15 @@ func handleSet(args []resp.Value, w io.Writer, s *store.Store) []string {
 		}
 	}
 
-	s.Set(key, value, ttl)
+	expireAt := s.Set(key, value, exp)
 	resp.WriteSimple(w, "OK")
-	return append([]string{"SET"}, stringArgs(args)...)
+
+	// log in one fixed form, with an absolute PXAT time.
+	entry := []string{"SET", key, value}
+	if !expireAt.IsZero() {
+		entry = append(entry, "PXAT", strconv.FormatInt(expireAt.UnixMilli(), 10))
+	}
+	return entry
 }
 
 func handleGet(args []resp.Value, w io.Writer, s *store.Store) []string {
