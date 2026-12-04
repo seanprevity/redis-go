@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"io"
+	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -439,5 +441,61 @@ func TestLogOrderMatchesStore(t *testing.T) {
 	want := run(s1, cmd("LRANGE", "l", "0", "-1"))
 	if got := run(replay(t, path), cmd("LRANGE", "l", "0", "-1")); got != want {
 		t.Fatal("replayed list order differs from the live store")
+	}
+}
+
+func TestPipelinedRepliesAreDurable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	log, err := aof.Open(path, aof.SyncNo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer log.Close()
+	s := store.NewStore()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // port 0 = any free port
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		handleConnection(conn, s, log)
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+
+	// Three commands in a single write, the way a pipelining client sends them.
+	req := "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n" +
+		"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n2\r\n" +
+		"*2\r\n$3\r\nGET\r\n$1\r\na\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	want := "+OK\r\n+OK\r\n$1\r\n1\r\n"
+	got := make([]byte, len(want))
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("reading replies: %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("replies = %q; want %q", got, want)
+	}
+
+	// The replies have arrived, so both SETs must already be in the file.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(data), "SET"); n != 2 {
+		t.Errorf("file has %d SET entries after replies were sent; want 2", n)
 	}
 }

@@ -1,10 +1,14 @@
 package aof
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seanprevity/redis-go/resp"
 )
@@ -30,7 +34,7 @@ func appendAndClose(t *testing.T, path string, cmds ...resp.Value) {
 		for i, item := range c.Array {
 			words[i] = item.Str
 		}
-		if err := a.Append(words); err != nil {
+		if _, err := a.Append(words); err != nil {
 			t.Fatalf("Append: %v", err)
 		}
 	}
@@ -126,7 +130,7 @@ func TestEachPolicyRoundTrips(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
-			if err := a.Append([]string{"SET", "k", "v"}); err != nil {
+			if _, err := a.Append([]string{"SET", "k", "v"}); err != nil {
 				t.Fatalf("Append: %v", err)
 			}
 			if err := a.Close(); err != nil {
@@ -244,5 +248,132 @@ func TestCorruptInMiddle(t *testing.T) {
 	}
 	if info.Size() != int64(len(contents)) {
 		t.Errorf("file changed from %d to %d bytes; damaged files must be left alone", len(contents), info.Size())
+	}
+}
+
+// Positions grow by each entry's encoded size.
+func TestAppendReturnsPositions(t *testing.T) {
+	a, err := Open(filepath.Join(t.TempDir(), "test.aof"), SyncNo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer a.Close()
+
+	entry := []string{"SET", "k", "v"}
+	size := int64(len("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")) // 27 bytes
+
+	for i := int64(1); i <= 3; i++ {
+		pos, err := a.Append(entry)
+		if err != nil || pos != i*size {
+			t.Fatalf("Append #%d = %d, %v; want %d, nil", i, pos, err, i*size)
+		}
+	}
+}
+
+// Append only buffers; nothing reaches the file until WaitDurable.
+func TestAppendBuffersUntilWaitDurable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	a, err := Open(path, SyncNo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer a.Close()
+
+	pos, err := a.Append([]string{"SET", "k", "v"})
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if info, _ := os.Stat(path); info.Size() != 0 {
+		t.Fatalf("file has %d bytes before WaitDurable; want 0", info.Size())
+	}
+
+	if err := a.WaitDurable(pos); err != nil {
+		t.Fatalf("WaitDurable: %v", err)
+	}
+	if info, _ := os.Stat(path); info.Size() != pos {
+		t.Fatalf("file has %d bytes after WaitDurable; want %d", info.Size(), pos)
+	}
+
+	// Waiting again for the same position is a no-op.
+	if err := a.WaitDurable(pos); err != nil {
+		t.Fatalf("second WaitDurable: %v", err)
+	}
+}
+
+// Every entry appended concurrently lands in the file exactly once.
+func TestConcurrentAppendsAllDurable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	a, err := Open(path, SyncNo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			pos, err := a.Append([]string{"SET", fmt.Sprintf("k%d", i), "v"})
+			if err != nil {
+				t.Errorf("Append: %v", err)
+				return
+			}
+			if err := a.WaitDurable(pos); err != nil {
+				t.Errorf("WaitDurable: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	got := loadAll(t, path)
+	if len(got) != 100 {
+		t.Fatalf("loaded %d entries; want 100", len(got))
+	}
+	seen := make(map[string]bool)
+	for _, v := range got {
+		key := v.Array[1].Str
+		if seen[key] {
+			t.Fatalf("key %q written twice", key)
+		}
+		seen[key] = true
+	}
+}
+
+// With a slow disk, concurrent writers share fsyncs instead of one each.
+func TestGroupCommitBatchesSyncs(t *testing.T) {
+	a, err := Open(filepath.Join(t.TempDir(), "test.aof"), SyncAlways)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer a.Close()
+
+	var syncs atomic.Int64
+	a.syncFn = func() error {
+		syncs.Add(1)
+		time.Sleep(2 * time.Millisecond) // pretend the disk is slow
+		return nil
+	}
+
+	const writers = 50
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			pos, err := a.Append([]string{"SET", fmt.Sprintf("k%d", i), "v"})
+			if err != nil {
+				t.Errorf("Append: %v", err)
+				return
+			}
+			if err := a.WaitDurable(pos); err != nil {
+				t.Errorf("WaitDurable: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+
+	n := syncs.Load()
+	t.Logf("%d writers needed %d fsyncs", writers, n)
+	if n >= writers {
+		t.Errorf("got %d fsyncs for %d writers; want fewer (batching isn't happening)", n, writers)
 	}
 }

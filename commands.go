@@ -335,10 +335,10 @@ func handleLRange(args []resp.Value, w io.Writer, s *store.Store) []string {
 	return nil
 }
 
-func handleCommand(v resp.Value, w io.Writer, s *store.Store, log *aof.AOF) {
+func handleCommand(v resp.Value, w io.Writer, s *store.Store, log *aof.AOF) int64 {
 	if v.Typ != '*' || len(v.Array) == 0 {
 		resp.WriteError(w, "ERR expected array of bulk strings")
-		return
+		return 0
 	}
 
 	cmd := strings.ToUpper(v.Array[0].Str)
@@ -347,7 +347,7 @@ func handleCommand(v resp.Value, w io.Writer, s *store.Store, log *aof.AOF) {
 	c, ok := commandHandlers[cmd]
 	if !ok {
 		resp.WriteError(w, fmt.Sprintf("ERR unknown command '%s'", v.Array[0].Str))
-		return
+		return 0
 	}
 
 	if c.write {
@@ -356,8 +356,11 @@ func handleCommand(v resp.Value, w io.Writer, s *store.Store, log *aof.AOF) {
 	}
 
 	if entry := c.handler(args, w, s); entry != nil && log != nil {
-		if err := log.Append(entry); err != nil {
+		v, err := log.Append(entry)
+		if err != nil {
 			fmt.Printf("aof append failed: %v\n", err)
 		}
+		return v
 	}
+	return 0
 }

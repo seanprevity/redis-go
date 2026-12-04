@@ -26,6 +26,18 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
+	var end, durable int64
+
+	// flushReplies makes this batch's writes durable, then sends the replies.
+	flushReplies := func() error {
+		if end > durable {
+			if err := log.WaitDurable(end); err != nil {
+				fmt.Printf("aof write failed: %v\n", err)
+			}
+			durable = end
+		}
+		return writer.Flush()
+	}
 
 	for {
 		v, err := resp.ReadValue(reader)
@@ -36,13 +48,18 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 			}
 			fmt.Printf("protocol error: %v\n", err)
 			resp.WriteError(writer, "ERR Protocol error")
-			writer.Flush()
+			flushReplies()
 			return
 		}
 
-		handleCommand(v, writer, s, log)
-		if err := writer.Flush(); err != nil {
-			return
+		if pos := handleCommand(v, writer, s, log); pos > end {
+			end = pos
+		}
+
+		if reader.Buffered() == 0 {
+			if err := flushReplies(); err != nil {
+				return
+			}
 		}
 	}
 }
