@@ -82,15 +82,16 @@ func main() {
 	pprofFlag := flag.Bool("pprof", false, "serve profiling data on localhost:6060")
 	flag.Parse()
 
+	// A bad flag value exits with status 2
+	policy, err := aof.ParsePolicy(*fsyncFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+
 	if *pprofFlag {
 		runtime.SetMutexProfileFraction(1)
 		go http.ListenAndServe("localhost:6060", nil)
-	}
-
-	policy, err := aof.ParsePolicy(*fsyncFlag)
-	if err != nil {
-		fmt.Println(err)
-		return
 	}
 
 	st := store.NewStore()

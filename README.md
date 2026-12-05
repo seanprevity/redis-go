@@ -41,6 +41,8 @@ Stop the server and start it again and the data will be restored from `appendonl
 | `-aof`         | `appendonly.aof` | Path to the append-only file                  |
 | `-pprof`       | `false`          | Serve profiling data on `localhost:6060`      |
 
+An invalid flag value prints an error to stderr and exits with status 2.
+
 ## Architecture
 
 ```mermaid
@@ -111,12 +113,12 @@ Setup: Macbook Air Apple M4, Go 1.27.1, Redis 8.12.0. Both servers on the same m
 
 ### AOF fsync policy (SET)
 
-| Policy     | redis-go | redis-go (`-P 16`) | Redis  | Redis (`-P 16`) |
-| ---------- | -------- | ------------------ | ------ | --------------- |
-| `always`   | 7.2k     | 88k                | 194k\* | 740k\*          |
-| `everysec` | 182k     | 917k               | 201k   | 1,471k          |
+| Policy     | redis-go | redis-go (`-P 16`) | Redis | Redis (`-P 16`) |
+| ---------- | -------- | ------------------ | ----- | --------------- |
+| `always`   | 6.5k     | 94k                | 7.1k  | 93k             |
+| `everysec` | 182k     | 917k               | 201k  | 1,471k          |
 
-\* Not a like-for-like comparison; see below.
+The `always` row is the mean of 3 runs, with Redis run as `redis-server --appendonly yes --appendfsync always --save ""`.
 
 ### Group commit: before and after (`-P 16`)
 
@@ -129,8 +131,6 @@ Setup: Macbook Air Apple M4, Go 1.27.1, Redis 8.12.0. Both servers on the same m
 | GET               | 704k   | 2.94M               | **3.12M**      |
 
 Without pipelining, the write limit rose from about 140k to about 183k ops/s, because the AOF system call no longer happens while holding the write lock.
-
-- **The `always` gap with Redis comes from how strongly each server syncs.** On macOS, Go's `File.Sync` uses `F_FULLFSYNC`, which waits for the drive to confirm the data is physically stored and takes about 3 ms here. That caps this server at roughly 330 fsyncs per second; group commit shares each one among ~20 waiting clients, giving ~7k writes per second. For Redis to reach 194k, each of its fsyncs would have to take around 0.25 ms, which suggests it is using the cheaper plain `fsync`, which only hands data to the drive's cache. Verifying this, and offering both modes, is listed under future work.
 
 ## Testing
 

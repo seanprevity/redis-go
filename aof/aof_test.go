@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -375,5 +376,38 @@ func TestGroupCommitBatchesSyncs(t *testing.T) {
 	t.Logf("%d writers needed %d fsyncs", writers, n)
 	if n >= writers {
 		t.Errorf("got %d fsyncs for %d writers; want fewer (batching isn't happening)", n, writers)
+	}
+}
+
+// Compares the two ways to sync on macOS: File.Sync (fcntl F_FULLFSYNC, what
+// the AOF uses) and plain fsync(2), which only reaches the drive's cache.
+// Each iteration writes one SET-sized entry, then syncs.
+// Run with: go test -run '^$' -bench Sync ./aof
+func BenchmarkSync(b *testing.B) {
+	entry := []byte("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+
+	for _, bm := range []struct {
+		name string
+		sync func(*os.File) error
+	}{
+		{"file.Sync", func(f *os.File) error { return f.Sync() }},
+		{"syscall.Fsync", func(f *os.File) error { return syscall.Fsync(int(f.Fd())) }},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			f, err := os.OpenFile(filepath.Join(b.TempDir(), "bench.aof"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer f.Close()
+
+			for b.Loop() {
+				if _, err := f.Write(entry); err != nil {
+					b.Fatal(err)
+				}
+				if err := bm.sync(f); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
