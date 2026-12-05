@@ -5,7 +5,8 @@ A Redis-compatible in-memory key-value server written in Go. It uses Redis wire 
 ## Features
 
 - **RESP protocol**: a streaming parser that handles split and pipelined commands, binary-safe values, and malformed input without crashing
-- **Commands**: `PING` `ECHO` `SET` `GET` `DEL` `EXISTS` `INCR` `DECR` `TTL` `PTTL` `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE`
+- **Commands**: `PING` `ECHO` `SET` `GET` `DEL` `EXISTS` `INCR` `DECR` `TTL` `PTTL` `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `MULTI` `EXEC` `DISCARD`
+- **Transactions**: `MULTI` / `EXEC` / `DISCARD` with Redis's exact replies and error rules; no other client's command, read or write, runs in the middle of an `EXEC`, and a transaction cut off by a crash is dropped on load rather than half-applied
 - **Key expiry**: `SET` with `EX` / `PX` / `EXAT` / `PXAT`; lazy expiry on access, and sampled background expiry
 - **Strings and lists**: lists are a ring buffer with O(1) push/pop at both ends
 - **Persistence**: append-only file (AOF) loaded on startup, with 3 fsync policies (`always` / `everysec` / `no`) and group commit, so concurrent writes share a single write and fsync
@@ -69,7 +70,13 @@ Each package depends only on the ones below it, so the parser and store are test
 ## Design decisions
 
 **Ordering writes with a lock rather than a single-threaded executor.**
-Real Redis runs every command on one thread. Here, each client has its own goroutine, so reads run in parallel across cores. The catch: two concurrent writes could hit the store in one order and the AOF in the other, and a restart would rebuild the wrong data. A write lock held across _both_ applying a command and logging it fixes that, while leaving reads unlocked. A single executor goroutine was the alternative; it would simplify transactions and replication but give up parallel reads.
+Real Redis runs every command on one thread. Here, each client has its own goroutine, so reads run in parallel across cores. The catch: two concurrent writes could hit the store in one order and the AOF in the other, and a restart would rebuild the wrong data. A write lock held across _both_ applying a command and logging it fixes that. It is a read-write lock: reads share it, so they still run in parallel, and only writes and `EXEC` hold it alone. A single executor goroutine was the alternative; it would simplify transactions and replication but give up parallel reads.
+
+**Transactions on the same lock.**
+`MULTI` makes the connection queue commands instead of running them. Unknown commands and wrong argument counts are caught while queuing (each command's `arity` lives in the command table, so the check happens in one place) and make `EXEC` abort; errors that only show up while running, like `WRONGTYPE`, just fill that command's slot in the reply array. `EXEC` holds the write lock exclusively for the whole queue. Because plain reads take the shared side of the same lock, no `GET` can land between two of a transaction's commands. This costs reads nothing measurable: GET is 213k → 213k ops/s, and 2.81M → 2.82M with `-P 16` (mean of 6 runs each). Holding the lock across the queue also keeps the transaction's AOF entries together, and they're wrapped in `MULTI` ... `EXEC` in the file. On load, a transaction is applied only once its `EXEC` has been read; if the file ends first, the whole transaction is dropped and the file is cut back to just before its `MULTI`.
+
+**Replies are written outside the lock.**
+With reads taking the lock too, a reply written straight to the socket could stall everyone: a client that stops reading fills its socket buffer, the write blocks while holding the lock, and every writer (and then every new reader) waits behind it. So each command writes its reply into a per-connection buffer while holding the lock, and the buffer is copied to the socket only after the lock is released. A test parks one client that never reads 64 MB of replies and checks another client is still served.
 
 **Atomic read-modify-write inside the store.**
 `INCR` done as `Get` then `Set` loses updates when two clients increment at once: both read 5 and both write 6. Every operation that reads, decides, and writes (`IncrBy`, `Push`, `Pop`, `TTL`) runs under a single lock inside the store. A test runs 100 concurrent increments and checks for exactly 100.
@@ -143,17 +150,19 @@ All tests run under the race detector. Coverage includes:
 
 - **Parser**: every RESP type, binary values containing `\r\n`, pipelined input, malformed and truncated input at every cut point
 - **Store**: expiry boundaries with a fake clock, lazy and active expiry, concurrent increments and pushes, map consistency invariants, list index clamping, and a model-based ring buffer test
-- **Commands**: replies and error messages for every command, multi-command sequences, `WRONGTYPE` in both directions, and exactly what each command logs
+- **Commands**: replies and error messages for every command (including the unknown-command message, byte for byte against Redis), multi-command sequences, `WRONGTYPE` in both directions, and exactly what each command logs
+- **Transactions**: every reply and error rule in a table test; an isolation test where readers, plain and transactional, must never see half of a concurrent transaction; concurrent transactions staying contiguous in the AOF and replaying identically; and a client that never reads not blocking others
 - **Shutdown** (over real TCP): idle clients don't delay it, a command in flight gets its reply and survives a restart, and a client that never reads is cut off at the timeout
-- **AOF**: round trips, reopening, every fsync policy, truncated tails at every cut point, mid-file corruption, and a full "write, restart, replay" cycle including expiry across a restart, and group commit (positions, buffering until `WaitDurable`, concurrent appends, and fsync batching with a slow fake disk)
+- **AOF**: round trips, reopening, every fsync policy, truncated tails at every cut point, transactions cut off at every point (dropped whole, file truncated before `MULTI`), mid-file corruption, and a full "write, restart, replay" cycle including expiry across a restart, and group commit (positions, buffering until `WaitDurable`, concurrent appends, and fsync batching with a slow fake disk)
 
 ## Limitations
 
 - Only strings and lists (no hashes, sets, or sorted sets)
-- No RDB snapshots, replication, transactions (`MULTI`/`EXEC`), or authentication
+- No RDB snapshots, replication, or authentication
+- Transactions have no `WATCH` / `UNWATCH` (optimistic locking)
 - The AOF is never compacted, so it grows with every write
 
 ## Future work
 
 - **AOF rewrite**: compact the log down to the current dataset in the background
-- **`MULTI` / `EXEC`**: upgrade the write lock to a read-write lock so a transaction runs with no other client's commands in between
+- **`WATCH` / `UNWATCH`**: abort an `EXEC` if a watched key changed since it was watched

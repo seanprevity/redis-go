@@ -150,7 +150,12 @@ func (a *AOF) Append(cmd []string) (int64, error) {
 	return a.appended, nil
 }
 
-// Replays AOF file for persistence
+// Load replays the AOF, calling apply for each command in order.
+//
+// A transaction is logged as MULTI, its commands, then EXEC. Load holds a
+// transaction back until its EXEC has been read and then applies it whole
+// (MULTI and EXEC included), so a transaction cut off by a crash is dropped,
+// and the file is truncated.
 func (a *AOF) Load(apply func(resp.Value)) error {
 	file, err := os.Open(a.path)
 	if err != nil {
@@ -159,22 +164,42 @@ func (a *AOF) Load(apply func(resp.Value)) error {
 	defer file.Close()
 
 	reader := bufio.NewReader(file)
-	var good int64 // where last command ended - used for truncating crashed files
+	var good int64          // where the last complete command ended
+	var txn []resp.Value    // an open transaction, from its MULTI on
+	var txnStart int64 = -1 // where the open transaction's MULTI begins, or -1
 
 	for {
 		v, err := resp.ReadValue(reader)
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			fmt.Fprintf(os.Stderr, "aof: last command is incomplete; truncating %s to %d bytes\n", a.path, good)
-			return a.file.Truncate(good)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			cut := good
+			if txnStart >= 0 {
+				cut = txnStart
+				fmt.Fprintf(os.Stderr, "aof: last transaction has no EXEC; dropping it and truncating %s to %d bytes\n", a.path, cut)
+			} else if errors.Is(err, io.ErrUnexpectedEOF) {
+				fmt.Fprintf(os.Stderr, "aof: last command is incomplete; truncating %s to %d bytes\n", a.path, cut)
+			} else {
+				return nil // clean end of file
+			}
+			return a.file.Truncate(cut)
 		}
 		if err != nil {
 			return fmt.Errorf("aof: corrupt at byte %d: %w", good, err)
 		}
 
-		apply(v)
+		switch {
+		case isWord(v, "MULTI"):
+			txnStart, txn = good, []resp.Value{v}
+		case txnStart >= 0:
+			txn = append(txn, v)
+			if isWord(v, "EXEC") {
+				for _, t := range txn {
+					apply(t)
+				}
+				txnStart, txn = -1, nil
+			}
+		default:
+			apply(v)
+		}
 
 		pos, err := file.Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -182,6 +207,11 @@ func (a *AOF) Load(apply func(resp.Value)) error {
 		}
 		good = pos - int64(reader.Buffered())
 	}
+}
+
+// isWord reports whether v is the one-word command word (like MULTI).
+func isWord(v resp.Value, word string) bool {
+	return v.Typ == '*' && len(v.Array) == 1 && strings.EqualFold(v.Array[0].Str, word)
 }
 
 // Close stops background syncing, writes out anything buffered, syncs once

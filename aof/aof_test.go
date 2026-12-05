@@ -1,6 +1,7 @@
 package aof
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -211,6 +212,73 @@ func TestTruncatedLastCommand(t *testing.T) {
 			}
 
 			// After recovering, new appends must produce a clean file.
+			appendAndClose(t, path, cmd("SET", "k2", "v2"))
+			want = append(want, cmd("SET", "k2", "v2"))
+			if got := loadAll(t, path); !reflect.DeepEqual(got, want) {
+				t.Errorf("after appending: loaded %+v; want %+v", got, want)
+			}
+		})
+	}
+}
+
+// enc encodes one logged command the way Append does.
+func enc(parts ...string) string {
+	var b bytes.Buffer
+	resp.WriteArray(&b, parts)
+	return b.String()
+}
+
+// A complete transaction is passed to apply whole, MULTI and EXEC included.
+func TestLoadCompleteTransaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	contents := enc("SET", "x", "0") + enc("MULTI") + enc("SET", "a", "1") + enc("SET", "b", "1") + enc("EXEC") + enc("SET", "y", "0")
+	if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []resp.Value{
+		cmd("SET", "x", "0"), cmd("MULTI"), cmd("SET", "a", "1"), cmd("SET", "b", "1"), cmd("EXEC"), cmd("SET", "y", "0"),
+	}
+	if got := loadAll(t, path); !reflect.DeepEqual(got, want) {
+		t.Errorf("loaded %+v; want %+v", got, want)
+	}
+	if info, _ := os.Stat(path); info.Size() != int64(len(contents)) {
+		t.Errorf("file changed from %d to %d bytes; a complete file must be left alone", len(contents), info.Size())
+	}
+}
+
+// A crash during a transaction must not half-apply it: none of it loads, and
+// the file is cut back to just before its MULTI.
+func TestLoadDropsUnfinishedTransaction(t *testing.T) {
+	before := enc("SET", "k", "v")
+	multi, setA, setB, exec := enc("MULTI"), enc("SET", "a", "1"), enc("SET", "b", "1"), enc("EXEC")
+
+	tails := map[string]string{
+		"only MULTI":                multi,
+		"cut inside MULTI":          multi[:5],
+		"commands but no EXEC":      multi + setA + setB,
+		"cut inside a command":      multi + setA + setB[:10],
+		"cut inside EXEC":           multi + setA + setB + exec[:len(exec)-1],
+		"one command, cut after":    multi + setA,
+		"cut right after the MULTI": multi + setA[:1],
+	}
+
+	for name, tail := range tails {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.aof")
+			if err := os.WriteFile(path, []byte(before+tail), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			want := []resp.Value{cmd("SET", "k", "v")}
+			if got := loadAll(t, path); !reflect.DeepEqual(got, want) {
+				t.Fatalf("loaded %+v; want only the command before the transaction", got)
+			}
+			if info, _ := os.Stat(path); info.Size() != int64(len(before)) {
+				t.Fatalf("file is %d bytes; want truncated to %d (before MULTI)", info.Size(), len(before))
+			}
+
+			// New appends after recovery must load as ordinary commands.
 			appendAndClose(t, path, cmd("SET", "k2", "v2"))
 			want = append(want, cmd("SET", "k2", "v2"))
 			if got := loadAll(t, path); !reflect.DeepEqual(got, want) {

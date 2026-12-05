@@ -284,3 +284,23 @@ func TestReadValueCleanEOF(t *testing.T) {
 		t.Errorf("err = %v; want io.EOF", err)
 	}
 }
+
+// A header followed by mixed values parses back as one array.
+func TestWriteArrayHeader(t *testing.T) {
+	var buf bytes.Buffer
+	WriteArrayHeader(&buf, 3)
+	WriteSimple(&buf, "OK")
+	WriteInteger(&buf, 7)
+	WriteError(&buf, "ERR boom")
+
+	if got, want := buf.String(), "*3\r\n+OK\r\n:7\r\n-ERR boom\r\n"; got != want {
+		t.Fatalf("wrote %q; want %q", got, want)
+	}
+	v, err := ReadValue(bufio.NewReader(&buf))
+	if err != nil {
+		t.Fatalf("ReadValue: %v", err)
+	}
+	if len(v.Array) != 3 || v.Array[0].Str != "OK" || v.Array[1].Num != 7 || v.Array[2].Str != "ERR boom" {
+		t.Errorf("parsed %+v; want [OK 7 ERR boom]", v)
+	}
+}

@@ -35,10 +35,15 @@ func WriteInteger(w io.Writer, n int64) error {
 	return err
 }
 
+// writes just an array header: *3\r\n. The caller then writes n values of any type.
+func WriteArrayHeader(w io.Writer, n int) error {
+	_, err := fmt.Fprintf(w, "*%d\r\n", n)
+	return err
+}
+
 // writes an array of bulk strings with the * header
 func WriteArray(w io.Writer, items []string) error {
-	_, err := fmt.Fprintf(w, "*%d\r\n", len(items))
-	if err != nil {
+	if err := WriteArrayHeader(w, len(items)); err != nil {
 		return err
 	}
 

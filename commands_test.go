@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +53,15 @@ func TestCommandReplies(t *testing.T) {
 	}{
 		// dispatch
 		{"unknown command", cmd("FOO"), "-ERR unknown command 'FOO'\r\n"},
+		// The expected strings below are byte-for-byte what Redis 8.12 replies.
+		{"unknown command with args", cmd("foo", "a", "b"), "-ERR unknown command 'foo', with args beginning with: 'a' 'b' \r\n"},
+		{"unknown command args share 128 bytes", cmd("FOO", strings.Repeat("a", 100), strings.Repeat("b", 100), "c"),
+			"-ERR unknown command 'FOO', with args beginning with: '" + strings.Repeat("a", 100) + "' '" + strings.Repeat("b", 25) + "' \r\n"},
+		{"unknown command long arg", cmd("FOO", strings.Repeat("a", 140)),
+			"-ERR unknown command 'FOO', with args beginning with: '" + strings.Repeat("a", 128) + "' \r\n"},
+		{"unknown command long name", cmd(strings.Repeat("N", 140)), "-ERR unknown command '" + strings.Repeat("N", 128) + "'\r\n"},
+		{"unknown command CRLF in arg", cmd("FOO", "a\r\nb!"), "-ERR unknown command 'FOO', with args beginning with: 'a  b!' \r\n"},
+		{"unknown empty command", cmd(""), "-ERR unknown command ''\r\n"},
 		{"lowercase command", cmd("ping"), "+PONG\r\n"},
 		{"not an array", resp.Value{Typ: '$', Str: "PING"}, notArrayErr},
 		{"empty array", resp.Value{Typ: '*', Array: []resp.Value{}}, notArrayErr},
@@ -131,7 +141,7 @@ func TestCommandReplies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			newTestServer(store.NewStore()).handleCommand(tt.cmd, &buf)
+			newTestServer(store.NewStore()).handleCommand(&client{}, tt.cmd, &buf)
 
 			if got := buf.String(); got != tt.want {
 				t.Errorf("reply = %q; want %q", got, tt.want)
@@ -140,12 +150,14 @@ func TestCommandReplies(t *testing.T) {
 	}
 }
 
-// run sends commands in order to one server and returns the last reply.
+// run sends commands in order from one client (like one connection) and
+// returns the last reply.
 func run(srv *server, cmds ...resp.Value) string {
 	var buf bytes.Buffer
+	cl := &client{}
 	for _, c := range cmds {
 		buf.Reset()
-		srv.handleCommand(c, &buf)
+		srv.handleCommand(cl, c, &buf)
 	}
 	return buf.String()
 }
@@ -234,7 +246,7 @@ func TestSetExpiryUnits(t *testing.T) {
 			current := start
 			s := store.NewStoreWithClock(func() time.Time { return current })
 
-			newTestServer(s).handleCommand(cmd(tt.args...), io.Discard)
+			newTestServer(s).handleCommand(&client{}, cmd(tt.args...), io.Discard)
 
 			current = start.Add(tt.stillAlive)
 			if _, ok, _ := s.Get("k"); !ok {
@@ -308,7 +320,7 @@ func TestReplayRestoresState(t *testing.T) {
 		cmd("LPOP", "l"),
 		cmd("GET", "k"),
 	} {
-		srv1.handleCommand(c, io.Discard)
+		srv1.handleCommand(&client{}, c, io.Discard)
 	}
 
 	if err := log.Close(); err != nil {
@@ -322,7 +334,7 @@ func TestReplayRestoresState(t *testing.T) {
 	defer log2.Close()
 
 	srv2 := newTestServer(store.NewStore())
-	if err := log2.Load(srv2.replayCommand); err != nil {
+	if err := srv2.replay(log2); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 
@@ -381,7 +393,7 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 	}
 
 	srv1 := newServer(store.NewStoreWithClock(func() time.Time { return start }), log)
-	srv1.handleCommand(cmd("SET", "k", "v", "PX", "5000"), io.Discard)
+	srv1.handleCommand(&client{}, cmd("SET", "k", "v", "PX", "5000"), io.Discard)
 	if err := log.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -396,7 +408,7 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 		defer l.Close()
 
 		srv := newTestServer(store.NewStoreWithClock(func() time.Time { return now }))
-		if err := l.Load(srv.replayCommand); err != nil {
+		if err := srv.replay(l); err != nil {
 			t.Fatalf("Load: %v", err)
 		}
 		return srv
@@ -420,7 +432,7 @@ func replay(t *testing.T, path string) *server {
 	defer l.Close()
 
 	srv := newTestServer(store.NewStore())
-	if err := l.Load(srv.replayCommand); err != nil {
+	if err := srv.replay(l); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	return srv
@@ -441,7 +453,7 @@ func TestReplayDoesNotAppend(t *testing.T) {
 		cmd("INCR", "n"),
 		cmd("LPOP", "l"),
 	} {
-		srv1.handleCommand(c, io.Discard)
+		srv1.handleCommand(&client{}, c, io.Discard)
 	}
 	if err := log.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -457,7 +469,7 @@ func TestReplayDoesNotAppend(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	srv2 := newServer(store.NewStore(), log2) // real AOF attached
-	if err := log2.Load(srv2.replayCommand); err != nil {
+	if err := srv2.replay(log2); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	if err := log2.Close(); err != nil {
@@ -488,7 +500,7 @@ func TestLogOrderMatchesStore(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 200 {
 		wg.Go(func() {
-			srv1.handleCommand(cmd("RPUSH", "l", strconv.Itoa(i)), io.Discard)
+			srv1.handleCommand(&client{}, cmd("RPUSH", "l", strconv.Itoa(i)), io.Discard)
 		})
 	}
 	wg.Wait()
@@ -708,5 +720,244 @@ func TestShutdownTimesOutOnHungClient(t *testing.T) {
 	}
 	if forced != 1 {
 		t.Errorf("shutdown force-closed %d connections; want 1 (the hung client)", forced)
+	}
+}
+
+// runAll sends commands in order from one client and returns every reply.
+func runAll(srv *server, cmds ...resp.Value) []string {
+	cl := &client{}
+	replies := make([]string, len(cmds))
+	for i, c := range cmds {
+		var buf bytes.Buffer
+		srv.handleCommand(cl, c, &buf)
+		replies[i] = buf.String()
+	}
+	return replies
+}
+
+func TestTransactions(t *testing.T) {
+	const (
+		ok        = "+OK\r\n"
+		queued    = "+QUEUED\r\n"
+		execAbort = "-EXECABORT Transaction discarded because of previous errors.\r\n"
+		wrongType = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+		null      = "$-1\r\n"
+	)
+
+	tests := []struct {
+		name string
+		cmds []resp.Value
+		want []string
+	}{
+		{"exec runs the queue in order",
+			[]resp.Value{cmd("MULTI"), cmd("SET", "a", "1"), cmd("INCR", "a"), cmd("GET", "a"), cmd("EXEC")},
+			[]string{ok, queued, queued, queued, "*3\r\n+OK\r\n:2\r\n$1\r\n2\r\n"}},
+		{"lowercase", []resp.Value{cmd("multi"), cmd("set", "a", "1"), cmd("exec")},
+			[]string{ok, queued, "*1\r\n+OK\r\n"}},
+		{"empty transaction", []resp.Value{cmd("MULTI"), cmd("EXEC")}, []string{ok, "*0\r\n"}},
+		{"nothing runs before exec", []resp.Value{cmd("MULTI"), cmd("SET", "a", "1"), cmd("DISCARD"), cmd("GET", "a")},
+			[]string{ok, queued, ok, null}},
+
+		// errors before running: reported at once, and EXEC aborts
+		{"nested multi is an error but doesn't abort",
+			[]resp.Value{cmd("MULTI"), cmd("MULTI"), cmd("SET", "a", "1"), cmd("EXEC")},
+			[]string{ok, "-ERR MULTI calls can not be nested\r\n", queued, "*1\r\n+OK\r\n"}},
+		{"unknown command aborts",
+			[]resp.Value{cmd("MULTI"), cmd("SET", "a", "1"), cmd("FOO"), cmd("EXEC"), cmd("GET", "a")},
+			[]string{ok, queued, "-ERR unknown command 'FOO'\r\n", execAbort, null}},
+		{"wrong arg count aborts",
+			[]resp.Value{cmd("MULTI"), cmd("SET", "a", "1"), cmd("GET"), cmd("EXEC"), cmd("GET", "a")},
+			[]string{ok, queued, "-ERR wrong number of arguments for 'get' command\r\n", execAbort, null}},
+		{"exec with args inside multi aborts on the spot",
+			[]resp.Value{cmd("MULTI"), cmd("SET", "a", "1"), cmd("EXEC", "x"), cmd("EXEC"), cmd("GET", "a")},
+			[]string{ok, queued, "-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command\r\n",
+				"-ERR EXEC without MULTI\r\n", null}},
+		{"discard with args inside multi aborts at exec",
+			[]resp.Value{cmd("MULTI"), cmd("DISCARD", "x"), cmd("EXEC")},
+			[]string{ok, "-ERR wrong number of arguments for 'discard' command\r\n", execAbort}},
+		{"multi with args outside a transaction",
+			[]resp.Value{cmd("MULTI", "x"), cmd("EXEC")},
+			[]string{"-ERR wrong number of arguments for 'multi' command\r\n", "-ERR EXEC without MULTI\r\n"}},
+
+		// errors while running: just that command's slot
+		{"runtime errors don't stop the others",
+			[]resp.Value{cmd("SET", "s", "str"), cmd("MULTI"), cmd("SET", "a", "1"), cmd("LPUSH", "s", "x"), cmd("INCR", "s"), cmd("GET", "a"), cmd("EXEC")},
+			[]string{ok, ok, queued, queued, queued, queued,
+				"*4\r\n+OK\r\n" + wrongType + "-ERR value is not an integer or out of range\r\n$1\r\n1\r\n"}},
+		{"ping with too many args fails only when run",
+			[]resp.Value{cmd("MULTI"), cmd("PING", "a", "b"), cmd("EXEC")},
+			[]string{ok, queued, "*1\r\n-ERR wrong number of arguments for 'ping' command\r\n"}},
+
+		// EXEC / DISCARD outside a transaction, and the state afterwards
+		{"exec without multi", []resp.Value{cmd("EXEC")}, []string{"-ERR EXEC without MULTI\r\n"}},
+		{"discard without multi", []resp.Value{cmd("DISCARD")}, []string{"-ERR DISCARD without MULTI\r\n"}},
+		{"back to normal after exec", []resp.Value{cmd("MULTI"), cmd("EXEC"), cmd("SET", "a", "1"), cmd("EXEC")},
+			[]string{ok, "*0\r\n", ok, "-ERR EXEC without MULTI\r\n"}},
+		{"back to normal after execabort", []resp.Value{cmd("MULTI"), cmd("FOO"), cmd("EXEC"), cmd("SET", "a", "1")},
+			[]string{ok, "-ERR unknown command 'FOO'\r\n", execAbort, ok}},
+		{"discard clears a failed transaction",
+			[]resp.Value{cmd("MULTI"), cmd("FOO"), cmd("DISCARD"), cmd("MULTI"), cmd("SET", "a", "1"), cmd("EXEC")},
+			[]string{ok, "-ERR unknown command 'FOO'\r\n", ok, ok, queued, "*1\r\n+OK\r\n"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runAll(newTestServer(store.NewStore()), tt.cmds...)
+			if !slices.Equal(got, tt.want) {
+				for i := range tt.want {
+					if i >= len(got) || got[i] != tt.want[i] {
+						t.Errorf("reply %d to %v = %q; want %q", i, tt.cmds[i].Array[0].Str, got[i], tt.want[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+// Transactions are isolated: no other client's command, read or write, runs
+// in the middle of one.
+func TestTransactionsAreIsolated(t *testing.T) {
+	srv := newTestServer(store.NewStore())
+	run(srv, cmd("SET", "a", "0"), cmd("SET", "b", "0"))
+
+	// parseInts reads replies like "$1\r\n5\r\n" (or an EXEC array of them).
+	parseInts := func(reply string) []int {
+		v, err := resp.ReadValue(bufio.NewReader(strings.NewReader(reply)))
+		if err != nil {
+			t.Errorf("bad reply %q: %v", reply, err)
+			return nil
+		}
+		vals := []resp.Value{v}
+		if v.Typ == '*' {
+			vals = v.Array
+		}
+		var out []int
+		for _, x := range vals {
+			n, _ := strconv.Atoi(x.Str)
+			out = append(out, n)
+		}
+		return out
+	}
+
+	const rounds = 3000
+	var done atomic.Bool
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		defer done.Store(true)
+		for n := 1; n <= rounds; n++ {
+			s := strconv.Itoa(n)
+			run(srv, cmd("MULTI"), cmd("SET", "a", s), cmd("SET", "b", s), cmd("EXEC"))
+		}
+	})
+
+	// Plain GETs: the writer sets a before b, so if a read of a sees round n,
+	// a later read of b must see n or newer. Seeing an older b means the reads
+	// landed in the middle of a transaction.
+	for range 2 {
+		wg.Go(func() {
+			for !done.Load() {
+				a := parseInts(run(srv, cmd("GET", "a")))
+				b := parseInts(run(srv, cmd("GET", "b")))
+				if len(a) == 1 && len(b) == 1 && b[0] < a[0] {
+					t.Errorf("read a=%d then b=%d: saw half of a transaction", a[0], b[0])
+					return
+				}
+			}
+		})
+	}
+
+	// Reads inside a transaction see a consistent snapshot.
+	for range 2 {
+		wg.Go(func() {
+			for !done.Load() {
+				got := parseInts(run(srv, cmd("MULTI"), cmd("GET", "a"), cmd("GET", "b"), cmd("EXEC")))
+				if len(got) != 2 || got[0] != got[1] {
+					t.Errorf("MULTI GET a GET b EXEC = %v; want equal values", got)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// A transaction's writes are logged together, wrapped in MULTI/EXEC, even
+// with other clients writing at the same time, and replay rebuilds the same
+// data. Transactions that change nothing log nothing.
+func TestTransactionsInAOF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	log, err := aof.Open(path, aof.SyncNo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	srv := newServer(store.NewStore(), log)
+
+	run(srv, cmd("MULTI"), cmd("GET", "a"), cmd("DEL", "missing"), cmd("EXEC")) // read-only: no markers
+
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			s := strconv.Itoa(i)
+			run(srv, cmd("MULTI"), cmd("RPUSH", "l", s+"a"), cmd("RPUSH", "l", s+"b"), cmd("EXEC"))
+		})
+		wg.Go(func() { run(srv, cmd("RPUSH", "l", "solo")) })
+	}
+	wg.Wait()
+
+	// In the live list, each transaction's two pushes must be adjacent.
+	checkPairs := func(where, lrange string) {
+		v, err := resp.ReadValue(bufio.NewReader(strings.NewReader(lrange)))
+		if err != nil {
+			t.Fatalf("%s: bad LRANGE reply: %v", where, err)
+		}
+		for i, x := range v.Array {
+			if strings.HasSuffix(x.Str, "a") && (i+1 >= len(v.Array) || v.Array[i+1].Str != strings.TrimSuffix(x.Str, "a")+"b") {
+				t.Fatalf("%s: %q is not followed by its partner; a transaction was interleaved", where, x.Str)
+			}
+		}
+		if len(v.Array) != 150 {
+			t.Fatalf("%s: list has %d items; want 150", where, len(v.Array))
+		}
+	}
+	live := run(srv, cmd("LRANGE", "l", "0", "-1"))
+	checkPairs("live", live)
+
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, e := strings.Count(string(data), "MULTI"), strings.Count(string(data), "EXEC"); m != 50 || e != 50 {
+		t.Errorf("AOF has %d MULTI and %d EXEC markers; want 50 each (none for the read-only transaction)", m, e)
+	}
+
+	replayed := run(replay(t, path), cmd("LRANGE", "l", "0", "-1"))
+	checkPairs("replayed", replayed)
+	if replayed != live {
+		t.Error("replayed list differs from the live one")
+	}
+}
+
+// A client that stops reading must not stall other clients: replies are
+// copied to the socket only after the command lock is released.
+func TestSlowReaderDoesNotBlockOthers(t *testing.T) {
+	_, ln, _, _ := startTestServer(t)
+	slow := dial(t, ln)
+	slow.send("SET", "big", strings.Repeat("x", 1<<20))
+	if got := slow.reply(); got != "OK" {
+		t.Fatalf("SET = %q; want OK", got)
+	}
+	for range 64 { // 64 MB of replies it will never read
+		slow.send("GET", "big")
+	}
+	time.Sleep(200 * time.Millisecond) // let the server block writing to it
+
+	other := dial(t, ln)
+	other.send("SET", "k", "v")
+	if got := other.reply(); got != "OK" { // reply() fails the test after 2s
+		t.Fatalf("SET from another client = %q; want OK", got)
 	}
 }

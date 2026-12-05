@@ -24,9 +24,12 @@ import (
 
 // server owns the state shared by all connections.
 type server struct {
-	store   *store.Store
-	aof     *aof.AOF   // nil means commands are not logged (tests without an AOF)
-	writeMu sync.Mutex // held across a write handler and its Append so AOF order matches store order
+	store *store.Store
+	aof   *aof.AOF // nil means commands are not logged (tests without an AOF)
+	// writeMu orders commands: reads hold RLock; a write holds Lock across its
+	// handler and Append so AOF order matches store order; EXEC holds Lock for
+	// its whole queue
+	writeMu sync.RWMutex
 
 	connMu  sync.Mutex            // guards conns and closing
 	conns   map[net.Conn]struct{} // live client connections
@@ -50,9 +53,8 @@ func (srv *server) serve(ln net.Listener) {
 			continue
 		}
 
-		// Register before starting the goroutine: wg.Add must not race with
-		// shutdown's wg.Wait, and a client accepted just as shutdown starts
-		// must be refused rather than missed.
+		// Register before starting the goroutine so wg.Add can't race with
+		// shutdown's wg.Wait.
 		srv.connMu.Lock()
 		if srv.closing {
 			srv.connMu.Unlock()
@@ -117,6 +119,7 @@ func (srv *server) handleConnection(conn net.Conn) {
 
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
+	cl := &client{}
 	var end, durable int64
 
 	// flushReplies makes this batch's writes durable, then sends the replies.
@@ -151,7 +154,7 @@ func (srv *server) handleConnection(conn net.Conn) {
 			return
 		}
 
-		if pos := srv.handleCommand(v, writer); pos > end {
+		if pos := srv.handleCommand(cl, v, writer); pos > end {
 			end = pos
 		}
 
@@ -191,7 +194,7 @@ func main() {
 
 	srv := newServer(st, aofLog)
 
-	if err := aofLog.Load(srv.replayCommand); err != nil {
+	if err := srv.replay(aofLog); err != nil {
 		fmt.Println("load aof:", err)
 		aofLog.Close()
 		return
