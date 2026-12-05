@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,7 +22,18 @@ import (
 	"github.com/seanprevity/redis-go/store"
 )
 
-func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
+// server owns the state shared by all connections.
+type server struct {
+	store   *store.Store
+	aof     *aof.AOF   // nil means commands are not logged (tests without an AOF)
+	writeMu sync.Mutex // held across a write handler and its Append so AOF order matches store order
+}
+
+func newServer(st *store.Store, log *aof.AOF) *server {
+	return &server{store: st, aof: log}
+}
+
+func (srv *server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 
 	reader := bufio.NewReader(conn)
@@ -31,7 +43,7 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 	// flushReplies makes this batch's writes durable, then sends the replies.
 	flushReplies := func() error {
 		if end > durable {
-			if err := log.WaitDurable(end); err != nil {
+			if err := srv.aof.WaitDurable(end); err != nil {
 				fmt.Printf("aof write failed: %v\n", err)
 			}
 			durable = end
@@ -52,7 +64,7 @@ func handleConnection(conn net.Conn, s *store.Store, log *aof.AOF) {
 			return
 		}
 
-		if pos := handleCommand(v, writer, s, log); pos > end {
+		if pos := srv.handleCommand(v, writer); pos > end {
 			end = pos
 		}
 
@@ -81,7 +93,7 @@ func main() {
 		return
 	}
 
-	s := store.NewStore()
+	st := store.NewStore()
 
 	aofLog, err := aof.Open(*aofPath, policy)
 	if err != nil {
@@ -90,15 +102,15 @@ func main() {
 	}
 	defer aofLog.Close()
 
-	if err := aofLog.Load(func(v resp.Value) {
-		handleCommand(v, io.Discard, s, nil)
-	}); err != nil {
+	srv := newServer(st, aofLog)
+
+	if err := aofLog.Load(srv.replayCommand); err != nil {
 		fmt.Println("load aof:", err)
 		return
 	}
 
-	s.StartExpiry(100 * time.Millisecond)
-	defer s.Close()
+	st.StartExpiry(100 * time.Millisecond)
+	defer st.Close()
 
 	ln, err := net.Listen("tcp", ":6379")
 	if err != nil {
@@ -124,6 +136,6 @@ func main() {
 			fmt.Println("accept failed:", err)
 			continue
 		}
-		go handleConnection(conn, s, aofLog)
+		go srv.handleConnection(conn)
 	}
 }

@@ -5,10 +5,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/seanprevity/redis-go/aof"
 	"github.com/seanprevity/redis-go/resp"
 	"github.com/seanprevity/redis-go/store"
 )
@@ -17,8 +15,6 @@ type command struct {
 	handler func(args []resp.Value, w io.Writer, s *store.Store) []string
 	write   bool
 }
-
-var writeMu sync.Mutex
 
 var commandHandlers = map[string]command{
 	"PING":   {handlePing, false},
@@ -335,7 +331,20 @@ func handleLRange(args []resp.Value, w io.Writer, s *store.Store) []string {
 	return nil
 }
 
-func handleCommand(v resp.Value, w io.Writer, s *store.Store, log *aof.AOF) int64 {
+// handleCommand runs a client command, writes its reply to w, and appends
+// write commands to the AOF. It returns the AOF position to wait on before
+// the reply may be sent, or 0 if nothing was logged.
+func (srv *server) handleCommand(v resp.Value, w io.Writer) int64 {
+	return srv.execute(v, w, true)
+}
+
+// replayCommand runs a command loaded from the AOF. It never appends to the
+// AOF and discards the reply.
+func (srv *server) replayCommand(v resp.Value) {
+	srv.execute(v, io.Discard, false)
+}
+
+func (srv *server) execute(v resp.Value, w io.Writer, logWrites bool) int64 {
 	if v.Typ != '*' || len(v.Array) == 0 {
 		resp.WriteError(w, "ERR expected array of bulk strings")
 		return 0
@@ -351,12 +360,12 @@ func handleCommand(v resp.Value, w io.Writer, s *store.Store, log *aof.AOF) int6
 	}
 
 	if c.write {
-		writeMu.Lock()
-		defer writeMu.Unlock()
+		srv.writeMu.Lock()
+		defer srv.writeMu.Unlock()
 	}
 
-	if entry := c.handler(args, w, s); entry != nil && log != nil {
-		v, err := log.Append(entry)
+	if entry := c.handler(args, w, srv.store); entry != nil && logWrites && srv.aof != nil {
+		v, err := srv.aof.Append(entry)
 		if err != nil {
 			fmt.Printf("aof append failed: %v\n", err)
 		}

@@ -27,6 +27,11 @@ func cmd(parts ...string) resp.Value {
 	return resp.Value{Typ: '*', Array: arr}
 }
 
+// newTestServer builds a server around st with no AOF.
+func newTestServer(st *store.Store) *server {
+	return newServer(st, nil)
+}
+
 func TestCommandReplies(t *testing.T) {
 	const (
 		syntaxErr    = "-ERR syntax error\r\n"
@@ -124,7 +129,7 @@ func TestCommandReplies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			handleCommand(tt.cmd, &buf, store.NewStore(), nil)
+			newTestServer(store.NewStore()).handleCommand(tt.cmd, &buf)
 
 			if got := buf.String(); got != tt.want {
 				t.Errorf("reply = %q; want %q", got, tt.want)
@@ -133,12 +138,12 @@ func TestCommandReplies(t *testing.T) {
 	}
 }
 
-// run sends commands in order to one store and returns the last reply.
-func run(s *store.Store, cmds ...resp.Value) string {
+// run sends commands in order to one server and returns the last reply.
+func run(srv *server, cmds ...resp.Value) string {
 	var buf bytes.Buffer
 	for _, c := range cmds {
 		buf.Reset()
-		handleCommand(c, &buf, s, nil)
+		srv.handleCommand(c, &buf)
 	}
 	return buf.String()
 }
@@ -201,7 +206,7 @@ func TestCommandSequences(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := run(store.NewStore(), tt.cmds...); got != tt.want {
+			if got := run(newTestServer(store.NewStore()), tt.cmds...); got != tt.want {
 				t.Errorf("reply = %q; want %q", got, tt.want)
 			}
 		})
@@ -227,7 +232,7 @@ func TestSetExpiryUnits(t *testing.T) {
 			current := start
 			s := store.NewStoreWithClock(func() time.Time { return current })
 
-			handleCommand(cmd(tt.args...), io.Discard, s, nil)
+			newTestServer(s).handleCommand(cmd(tt.args...), io.Discard)
 
 			current = start.Add(tt.stillAlive)
 			if _, ok, _ := s.Get("k"); !ok {
@@ -269,7 +274,7 @@ func TestLoggedEntries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := store.NewStore()
-			run(s, tt.setup...)
+			run(newTestServer(s), tt.setup...)
 
 			name := strings.ToUpper(tt.cmd.Array[0].Str)
 			got := commandHandlers[name].handler(tt.cmd.Array[1:], io.Discard, s)
@@ -290,7 +295,7 @@ func TestReplayRestoresState(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	s1 := store.NewStore()
+	srv1 := newServer(store.NewStore(), log)
 	for _, c := range []resp.Value{
 		cmd("SET", "k", "v"),
 		cmd("RPUSH", "l", "a", "b"),
@@ -301,7 +306,7 @@ func TestReplayRestoresState(t *testing.T) {
 		cmd("LPOP", "l"),
 		cmd("GET", "k"),
 	} {
-		handleCommand(c, io.Discard, s1, log)
+		srv1.handleCommand(c, io.Discard)
 	}
 
 	if err := log.Close(); err != nil {
@@ -314,8 +319,8 @@ func TestReplayRestoresState(t *testing.T) {
 	}
 	defer log2.Close()
 
-	s2 := store.NewStore()
-	if err := log2.Load(func(v resp.Value) { handleCommand(v, io.Discard, s2, nil) }); err != nil {
+	srv2 := newTestServer(store.NewStore())
+	if err := log2.Load(srv2.replayCommand); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 
@@ -329,7 +334,7 @@ func TestReplayRestoresState(t *testing.T) {
 		{cmd("EXISTS", "gone"), ":0\r\n"},
 	}
 	for _, c := range checks {
-		if got := run(s2, c.cmd); got != c.want {
+		if got := run(srv2, c.cmd); got != c.want {
 			t.Errorf("%v after replay = %q; want %q", c.cmd.Array[0].Str, got, c.want)
 		}
 	}
@@ -373,14 +378,14 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	s1 := store.NewStoreWithClock(func() time.Time { return start })
-	handleCommand(cmd("SET", "k", "v", "PX", "5000"), io.Discard, s1, log)
+	srv1 := newServer(store.NewStoreWithClock(func() time.Time { return start }), log)
+	srv1.handleCommand(cmd("SET", "k", "v", "PX", "5000"), io.Discard)
 	if err := log.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
 	// restart the server at the given time.
-	replayAt := func(now time.Time) *store.Store {
+	replayAt := func(now time.Time) *server {
 		t.Helper()
 		l, err := aof.Open(path, aof.SyncNo)
 		if err != nil {
@@ -388,11 +393,11 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 		}
 		defer l.Close()
 
-		s := store.NewStoreWithClock(func() time.Time { return now })
-		if err := l.Load(func(v resp.Value) { handleCommand(v, io.Discard, s, nil) }); err != nil {
+		srv := newTestServer(store.NewStoreWithClock(func() time.Time { return now }))
+		if err := l.Load(srv.replayCommand); err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		return s
+		return srv
 	}
 
 	if got := run(replayAt(start.Add(4*time.Second)), cmd("PTTL", "k")); got != ":1000\r\n" {
@@ -403,8 +408,8 @@ func TestReplayKeepsOriginalExpiry(t *testing.T) {
 	}
 }
 
-// replay loads the AOF at path into a new store (real clock).
-func replay(t *testing.T, path string) *store.Store {
+// replay loads the AOF at path into a new server (real clock).
+func replay(t *testing.T, path string) *server {
 	t.Helper()
 	l, err := aof.Open(path, aof.SyncNo)
 	if err != nil {
@@ -412,11 +417,62 @@ func replay(t *testing.T, path string) *store.Store {
 	}
 	defer l.Close()
 
-	s := store.NewStore()
-	if err := l.Load(func(v resp.Value) { handleCommand(v, io.Discard, s, nil) }); err != nil {
+	srv := newTestServer(store.NewStore())
+	if err := l.Load(srv.replayCommand); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	return s
+	return srv
+}
+
+// Replay must never append to the AOF, even when the server has one attached,
+// or every restart would duplicate the whole log.
+func TestReplayDoesNotAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.aof")
+	log, err := aof.Open(path, aof.SyncNo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	srv1 := newServer(store.NewStore(), log)
+	for _, c := range []resp.Value{
+		cmd("SET", "k", "v"),
+		cmd("RPUSH", "l", "a", "b"),
+		cmd("INCR", "n"),
+		cmd("LPOP", "l"),
+	} {
+		srv1.handleCommand(c, io.Discard)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	log2, err := aof.Open(path, aof.SyncNo)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	srv2 := newServer(store.NewStore(), log2) // real AOF attached
+	if err := log2.Load(srv2.replayCommand); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := log2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("AOF changed during replay: %d bytes before, %d after", len(before), len(after))
+	}
+	// sanity check that replay actually ran
+	if got := run(srv2, cmd("GET", "k")); got != "$1\r\nv\r\n" {
+		t.Errorf("GET k after replay = %q; want \"$1\\r\\nv\\r\\n\"", got)
+	}
 }
 
 func TestLogOrderMatchesStore(t *testing.T) {
@@ -426,11 +482,11 @@ func TestLogOrderMatchesStore(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	s1 := store.NewStore()
+	srv1 := newServer(store.NewStore(), log)
 	var wg sync.WaitGroup
 	for i := range 200 {
 		wg.Go(func() {
-			handleCommand(cmd("RPUSH", "l", strconv.Itoa(i)), io.Discard, s1, log)
+			srv1.handleCommand(cmd("RPUSH", "l", strconv.Itoa(i)), io.Discard)
 		})
 	}
 	wg.Wait()
@@ -438,7 +494,7 @@ func TestLogOrderMatchesStore(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	want := run(s1, cmd("LRANGE", "l", "0", "-1"))
+	want := run(srv1, cmd("LRANGE", "l", "0", "-1"))
 	if got := run(replay(t, path), cmd("LRANGE", "l", "0", "-1")); got != want {
 		t.Fatal("replayed list order differs from the live store")
 	}
@@ -451,7 +507,7 @@ func TestPipelinedRepliesAreDurable(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer log.Close()
-	s := store.NewStore()
+	srv := newServer(store.NewStore(), log)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0") // port 0 = any free port
 	if err != nil {
@@ -463,7 +519,7 @@ func TestPipelinedRepliesAreDurable(t *testing.T) {
 		if err != nil {
 			return
 		}
-		handleConnection(conn, s, log)
+		srv.handleConnection(conn)
 	}()
 
 	conn, err := net.Dial("tcp", ln.Addr().String())
