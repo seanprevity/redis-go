@@ -27,10 +27,89 @@ type server struct {
 	store   *store.Store
 	aof     *aof.AOF   // nil means commands are not logged (tests without an AOF)
 	writeMu sync.Mutex // held across a write handler and its Append so AOF order matches store order
+
+	connMu  sync.Mutex            // guards conns and closing
+	conns   map[net.Conn]struct{} // live client connections
+	closing bool                  // set once shutdown starts to deny new connections
+	wg      sync.WaitGroup        // one count per live connection goroutine
 }
 
 func newServer(st *store.Store, log *aof.AOF) *server {
-	return &server{store: st, aof: log}
+	return &server{store: st, aof: log, conns: make(map[net.Conn]struct{})}
+}
+
+// serve accepts clients until ln is closed.
+func (srv *server) serve(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			fmt.Println("accept failed:", err)
+			continue
+		}
+
+		// Register before starting the goroutine: wg.Add must not race with
+		// shutdown's wg.Wait, and a client accepted just as shutdown starts
+		// must be refused rather than missed.
+		srv.connMu.Lock()
+		if srv.closing {
+			srv.connMu.Unlock()
+			conn.Close()
+			continue
+		}
+		srv.conns[conn] = struct{}{}
+		srv.wg.Add(1)
+		srv.connMu.Unlock()
+
+		go func() {
+			defer srv.wg.Done()
+			defer func() {
+				srv.connMu.Lock()
+				delete(srv.conns, conn)
+				srv.connMu.Unlock()
+			}()
+			srv.handleConnection(conn)
+		}()
+	}
+}
+
+// shutdown stops accepting clients and drains the connected ones. Each
+// connection gets a read deadline: an idle one wakes from
+// ReadValue at once and exits, while one running a command finishes it,
+// sends its replies, and exits on its next read. Connections still open
+// after timeout are closed by force. It returns how many were forced.
+func (srv *server) shutdown(ln net.Listener, timeout time.Duration) int {
+	ln.Close()
+
+	srv.connMu.Lock()
+	srv.closing = true
+	for conn := range srv.conns {
+		conn.SetReadDeadline(time.Now())
+	}
+	srv.connMu.Unlock()
+
+	drained := make(chan struct{})
+	go func() {
+		srv.wg.Wait()
+		close(drained)
+	}()
+
+	select {
+	case <-drained:
+		return 0
+	case <-time.After(timeout):
+		// Force close
+		srv.connMu.Lock()
+		forced := len(srv.conns)
+		for conn := range srv.conns {
+			conn.Close()
+		}
+		srv.connMu.Unlock()
+		<-drained
+		return forced
+	}
 }
 
 func (srv *server) handleConnection(conn net.Conn) {
@@ -54,6 +133,14 @@ func (srv *server) handleConnection(conn net.Conn) {
 	for {
 		v, err := resp.ReadValue(reader)
 		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				// Shutdown: send replies for commands already run.
+				flushReplies()
+				return
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return // force-closed
+			}
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
 				fmt.Println("Client closed connection.")
 				return
@@ -101,42 +188,42 @@ func main() {
 		fmt.Println("open aof:", err)
 		return
 	}
-	defer aofLog.Close()
 
 	srv := newServer(st, aofLog)
 
 	if err := aofLog.Load(srv.replayCommand); err != nil {
 		fmt.Println("load aof:", err)
+		aofLog.Close()
 		return
 	}
-
-	st.StartExpiry(100 * time.Millisecond)
-	defer st.Close()
 
 	ln, err := net.Listen("tcp", ":6379")
 	if err != nil {
 		fmt.Println("error listening:", err)
+		aofLog.Close()
 		return
 	}
 
+	st.StartExpiry(100 * time.Millisecond)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		ln.Close()
-	}()
 
 	fmt.Printf("listening on :6379 (appendfsync=%s)\n", *fsyncFlag)
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				fmt.Println("shutting down")
-				return
-			}
-			fmt.Println("accept failed:", err)
-			continue
-		}
-		go srv.handleConnection(conn)
+	go srv.serve(ln)
+	<-ctx.Done()
+	stop() // a second Ctrl-C kills the process at once
+
+	fmt.Println("shutting down")
+	if forced := srv.shutdown(ln, shutdownTimeout); forced > 0 {
+		fmt.Printf("closed %d connection(s) that did not finish within %v\n", forced, shutdownTimeout)
 	}
+	// close AOF and store
+	if err := aofLog.Close(); err != nil {
+		fmt.Println("close aof:", err)
+	}
+	st.Close()
+	fmt.Println("shutdown complete")
 }
+
+const shutdownTimeout = 5 * time.Second

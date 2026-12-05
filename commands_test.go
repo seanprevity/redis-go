@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -553,5 +555,158 @@ func TestPipelinedRepliesAreDurable(t *testing.T) {
 	}
 	if n := strings.Count(string(data), "SET"); n != 2 {
 		t.Errorf("file has %d SET entries after replies were sent; want 2", n)
+	}
+}
+
+// startTestServer serves a fresh store and AOF on a free local port.
+func startTestServer(t *testing.T) (srv *server, ln net.Listener, log *aof.AOF, path string) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "test.aof")
+	log, err := aof.Open(path, aof.SyncNo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { log.Close() })
+
+	ln, err = net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	srv = newServer(store.NewStore(), log)
+	go srv.serve(ln)
+	return srv, ln, log, path
+}
+
+// testClient is one TCP client connection that speaks RESP.
+type testClient struct {
+	t    *testing.T
+	conn net.Conn
+	r    *bufio.Reader
+}
+
+func dial(t *testing.T, ln net.Listener) *testClient {
+	t.Helper()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return &testClient{t: t, conn: conn, r: bufio.NewReader(conn)}
+}
+
+func (c *testClient) send(parts ...string) {
+	c.t.Helper()
+	if err := resp.WriteArray(c.conn, parts); err != nil {
+		c.t.Fatalf("send %v: %v", parts, err)
+	}
+}
+
+// reply reads one reply and returns its string form (simple, bulk, or error).
+func (c *testClient) reply() string {
+	c.t.Helper()
+	c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	v, err := resp.ReadValue(c.r)
+	if err != nil {
+		c.t.Fatalf("reading reply: %v", err)
+	}
+	return v.Str
+}
+
+// An idle client must not hold up shutdown, and it sees the connection close.
+func TestShutdownClosesIdleConnections(t *testing.T) {
+	srv, ln, _, _ := startTestServer(t)
+	c := dial(t, ln)
+	c.send("PING")
+	if got := c.reply(); got != "PONG" {
+		t.Fatalf("PING = %q; want PONG", got)
+	}
+
+	start := time.Now()
+	if forced := srv.shutdown(ln, 5*time.Second); forced != 0 {
+		t.Errorf("shutdown force-closed %d connections; want 0", forced)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("shutdown took %v with only an idle client; want well under the 5s timeout", took)
+	}
+
+	c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.r.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Errorf("idle client read after shutdown: err = %v; want io.EOF", err)
+	}
+
+	// New clients are refused once shutdown has run.
+	if conn, err := net.Dial("tcp", ln.Addr().String()); err == nil {
+		conn.Close()
+		t.Error("Dial succeeded after shutdown; want the listener closed")
+	}
+}
+
+// A command already running when shutdown starts finishes, its reply is
+// sent, and its write is in the AOF.
+func TestShutdownFinishesInFlightCommand(t *testing.T) {
+	srv, ln, log, path := startTestServer(t)
+	c := dial(t, ln)
+
+	// Holding writeMu parks the server's handler for SET mid-command.
+	srv.writeMu.Lock()
+	unlock := sync.OnceFunc(srv.writeMu.Unlock)
+	defer unlock()
+
+	c.send("SET", "k", "v")
+	time.Sleep(100 * time.Millisecond) // let the server read the SET and block on writeMu
+
+	done := make(chan int, 1)
+	go func() { done <- srv.shutdown(ln, 5*time.Second) }()
+
+	select {
+	case <-done:
+		t.Fatal("shutdown finished while a command was still in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	unlock()
+	if got := c.reply(); got != "OK" {
+		t.Fatalf("in-flight SET reply = %q; want OK", got)
+	}
+	select {
+	case forced := <-done:
+		if forced != 0 {
+			t.Errorf("shutdown force-closed %d connections; want 0", forced)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not finish after the in-flight command completed")
+	}
+
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := run(replay(t, path), cmd("GET", "k")); got != "$1\r\nv\r\n" {
+		t.Errorf("GET k after restart = %q; want the in-flight write", got)
+	}
+}
+
+// A client that never reads its replies blocks the server's writes; shutdown
+// must give up on it after the timeout instead of hanging.
+func TestShutdownTimesOutOnHungClient(t *testing.T) {
+	srv, ln, _, _ := startTestServer(t)
+	c := dial(t, ln)
+
+	c.send("SET", "big", strings.Repeat("x", 1<<20))
+	if got := c.reply(); got != "OK" {
+		t.Fatalf("SET = %q; want OK", got)
+	}
+	// 64 MB of replies, far more than the socket buffers hold, and never read.
+	for range 64 {
+		c.send("GET", "big")
+	}
+	time.Sleep(200 * time.Millisecond) // let the server fill the buffers and block
+
+	start := time.Now()
+	forced := srv.shutdown(ln, 200*time.Millisecond)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("shutdown took %v; want about the 200ms timeout", took)
+	}
+	if forced != 1 {
+		t.Errorf("shutdown force-closed %d connections; want 1 (the hung client)", forced)
 	}
 }

@@ -11,6 +11,7 @@ A Redis-compatible in-memory key-value server written in Go. It uses Redis wire 
 - **Persistence**: append-only file (AOF) loaded on startup, with 3 fsync policies (`always` / `everysec` / `no`) and group commit, so concurrent writes share a single write and fsync
 - **Crash recovery**: a half-written final command is detected and truncated, while corruption mid-file stops startup
 - **Concurrent clients**: one goroutine per connection; reads run in parallel, writes are ordered so the AOF always matches memory
+- **Graceful shutdown**: on Ctrl-C or SIGTERM, commands already received finish and get their replies, idle clients are disconnected at once, and the AOF closes only after every connection is done (5-second limit for stuck clients)
 
 ## Quick start
 
@@ -143,6 +144,7 @@ All tests run under the race detector. Coverage includes:
 - **Parser**: every RESP type, binary values containing `\r\n`, pipelined input, malformed and truncated input at every cut point
 - **Store**: expiry boundaries with a fake clock, lazy and active expiry, concurrent increments and pushes, map consistency invariants, list index clamping, and a model-based ring buffer test
 - **Commands**: replies and error messages for every command, multi-command sequences, `WRONGTYPE` in both directions, and exactly what each command logs
+- **Shutdown** (over real TCP): idle clients don't delay it, a command in flight gets its reply and survives a restart, and a client that never reads is cut off at the timeout
 - **AOF**: round trips, reopening, every fsync policy, truncated tails at every cut point, mid-file corruption, and a full "write, restart, replay" cycle including expiry across a restart, and group commit (positions, buffering until `WaitDurable`, concurrent appends, and fsync batching with a slow fake disk)
 
 ## Limitations
