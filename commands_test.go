@@ -136,6 +136,13 @@ func TestCommandReplies(t *testing.T) {
 		{"lrange non-integer start", cmd("LRANGE", "k", "a", "1"), notIntErr},
 		{"lrange non-integer stop", cmd("LRANGE", "k", "0", "b"), notIntErr},
 		{"lrange missing key", cmd("LRANGE", "nope", "0", "-1"), "*0\r\n"},
+
+		// DBSIZE / INFO
+		{"dbsize empty", cmd("DBSIZE"), ":0\r\n"},
+		{"dbsize with args", cmd("DBSIZE", "x"), wrongArgs("dbsize")},
+		{"info memory", cmd("INFO", "MEMORY"), bulk("# Memory\r\nused_memory:0\r\nmaxmemory:0\r\nmaxmemory_policy:noeviction\r\n")},
+		{"info stats", cmd("INFO", "stats"), bulk("# Stats\r\nevicted_keys:0\r\n")},
+		{"info unknown section", cmd("INFO", "nope"), "$0\r\n\r\n"},
 	}
 
 	for _, tt := range tests {

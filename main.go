@@ -170,12 +170,23 @@ func main() {
 	fsyncFlag := flag.String("appendfsync", "everysec", "AOF fsync policy: always, everysec, or no")
 	aofPath := flag.String("aof", "appendonly.aof", "path to the append-only file")
 	pprofFlag := flag.Bool("pprof", false, "serve profiling data on localhost:6060")
+	maxmemory := flag.Int64("maxmemory", 0, "memory limit in bytes (estimated); 0 means unlimited")
+	evictionFlag := flag.String("maxmemory-policy", "noeviction", "at the limit: noeviction or allkeys-lru")
 	flag.Parse()
 
 	// A bad flag value exits with status 2
 	policy, err := aof.ParsePolicy(*fsyncFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	eviction, err := store.ParsePolicy(*evictionFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if *maxmemory < 0 {
+		fmt.Fprintf(os.Stderr, "invalid maxmemory %d (want bytes >= 0)\n", *maxmemory)
 		os.Exit(2)
 	}
 
@@ -185,6 +196,7 @@ func main() {
 	}
 
 	st := store.NewStore()
+	st.SetMaxMemory(*maxmemory, eviction)
 
 	aofLog, err := aof.Open(*aofPath, policy)
 	if err != nil {
@@ -212,7 +224,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Printf("listening on :6379 (appendfsync=%s)\n", *fsyncFlag)
+	fmt.Printf("listening on :6379 (appendfsync=%s, maxmemory=%d, maxmemory-policy=%s)\n", *fsyncFlag, *maxmemory, eviction)
 	go srv.serve(ln)
 	<-ctx.Done()
 	stop() // a second Ctrl-C kills the process at once

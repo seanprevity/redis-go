@@ -20,28 +20,33 @@ type command struct {
 	// N means exactly N, -N means at least N.
 	arity int
 	write bool
+	// denyOOM commands can grow memory, so they need room under maxmemory
+	// before they run.
+	denyOOM bool
 }
 
 var commandHandlers = map[string]command{
-	"PING":    {handlePing, -1, false},
-	"ECHO":    {handleEcho, 2, false},
-	"SET":     {handleSet, -3, true},
-	"GET":     {handleGet, 2, false},
-	"DEL":     {handleDel, -2, true},
-	"EXISTS":  {handleExists, -2, false},
-	"INCR":    {handleIncr, 2, true},
-	"DECR":    {handleDecr, 2, true},
-	"TTL":     {handleTTL, 2, false},
-	"PTTL":    {handlePTTL, 2, false},
-	"LPUSH":   {pushHandler("lpush", true), -3, true},
-	"RPUSH":   {pushHandler("rpush", false), -3, true},
-	"LPOP":    {popHandler("lpop", true), 2, true},
-	"RPOP":    {popHandler("rpop", false), 2, true},
-	"LLEN":    {handleLlen, 2, false},
-	"LRANGE":  {handleLRange, 4, false},
-	"MULTI":   {nil, 1, false},
-	"EXEC":    {nil, 1, false},
-	"DISCARD": {nil, 1, false},
+	"PING":    {handlePing, -1, false, false},
+	"ECHO":    {handleEcho, 2, false, false},
+	"SET":     {handleSet, -3, true, true},
+	"GET":     {handleGet, 2, false, false},
+	"DEL":     {handleDel, -2, true, false},
+	"EXISTS":  {handleExists, -2, false, false},
+	"INCR":    {handleIncr, 2, true, true},
+	"DECR":    {handleDecr, 2, true, true},
+	"TTL":     {handleTTL, 2, false, false},
+	"PTTL":    {handlePTTL, 2, false, false},
+	"LPUSH":   {pushHandler("lpush", true), -3, true, true},
+	"RPUSH":   {pushHandler("rpush", false), -3, true, true},
+	"LPOP":    {popHandler("lpop", true), 2, true, false},
+	"RPOP":    {popHandler("rpop", false), 2, true, false},
+	"LLEN":    {handleLlen, 2, false, false},
+	"LRANGE":  {handleLRange, 4, false, false},
+	"DBSIZE":  {handleDBSize, 1, false, false},
+	"INFO":    {handleInfo, -1, false, false},
+	"MULTI":   {nil, 1, false, false},
+	"EXEC":    {nil, 1, false, false},
+	"DISCARD": {nil, 1, false, false},
 }
 
 func (c command) arityOK(n int) bool {
@@ -357,6 +362,59 @@ func handleLRange(args []resp.Value, w io.Writer, s *store.Store) []string {
 	return nil
 }
 
+func handleDBSize(_ []resp.Value, w io.Writer, s *store.Store) []string {
+	resp.WriteInteger(w, int64(s.DBSize()))
+	return nil
+}
+
+// handleInfo supports the memory and stats sections.
+func handleInfo(args []resp.Value, w io.Writer, s *store.Store) []string {
+	memory, stats := len(args) == 0, len(args) == 0
+	for _, a := range args {
+		switch strings.ToLower(a.Str) {
+		case "default", "all", "everything":
+			memory, stats = true, true
+		case "memory":
+			memory = true
+		case "stats":
+			stats = true
+		}
+	}
+
+	used, maxmemory, policy, evicted := s.MemoryInfo()
+	var sections []string
+	if memory {
+		sections = append(sections, fmt.Sprintf("# Memory\r\nused_memory:%d\r\nmaxmemory:%d\r\nmaxmemory_policy:%s\r\n",
+			used, maxmemory, policy))
+	}
+	if stats {
+		sections = append(sections, fmt.Sprintf("# Stats\r\nevicted_keys:%d\r\n", evicted))
+	}
+	resp.WriteBulk(w, strings.Join(sections, "\r\n"))
+	return nil
+}
+
+// makeRoom runs before a denyOOM command. It asks the store to make room for
+// the command's estimated size.
+//
+// It returns a DEL entry for any keys evicted, which must be logged before the
+// command's own entry so replay deletes them too, and ErrOOM if the command
+// must not run.
+func (srv *server) makeRoom(c command, args []resp.Value) ([]string, error) {
+	if !c.denyOOM {
+		return nil, nil
+	}
+	need := int64(store.EntryOverhead)
+	for _, a := range args {
+		need += int64(len(a.Str) + store.ItemOverhead)
+	}
+	evicted, err := srv.store.Evict(need)
+	if len(evicted) == 0 {
+		return nil, err
+	}
+	return append([]string{"DEL"}, evicted...), err
+}
+
 // handleCommand runs one command from cl, writes its reply to w, and appends
 // write commands to the AOF. It returns the AOF position to wait on before
 // the reply may be sent, or 0 if nothing was logged.
@@ -365,7 +423,8 @@ func (srv *server) handleCommand(cl *client, v resp.Value, w io.Writer) int64 {
 }
 
 // replay loads the AOF into the store. One client replays the whole file, so
-// MULTI ... EXEC entries run as transactions. Replay never appends to the AOF.
+// MULTI ... EXEC entries run as transactions. Replay never appends to the AOF
+// and never evicts.
 func (srv *server) replay(log *aof.AOF) error {
 	cl := &client{}
 	return log.Load(func(v resp.Value) {
@@ -373,7 +432,9 @@ func (srv *server) replay(log *aof.AOF) error {
 	})
 }
 
-func (srv *server) execute(cl *client, v resp.Value, w io.Writer, logWrites bool) int64 {
+// execute runs one command. live is false only during replay: then nothing
+// is appended to the AOF and maxmemory isn't enforced.
+func (srv *server) execute(cl *client, v resp.Value, w io.Writer, live bool) int64 {
 	if v.Typ != '*' || len(v.Array) == 0 {
 		cl.reject(w, "ERR expected array of bulk strings")
 		return 0
@@ -415,7 +476,7 @@ func (srv *server) execute(cl *client, v resp.Value, w io.Writer, logWrites bool
 		resp.WriteSimple(w, "OK")
 		return 0
 	case "EXEC":
-		return srv.exec(cl, w, logWrites)
+		return srv.exec(cl, w, live)
 	}
 
 	if cl.inMulti {
@@ -435,7 +496,17 @@ func (srv *server) execute(cl *client, v resp.Value, w io.Writer, logWrites bool
 			srv.writeMu.RLock()
 			defer srv.writeMu.RUnlock()
 		}
-		if entry := c.handler(args, &cl.out, srv.store); entry != nil && logWrites {
+		if live {
+			del, err := srv.makeRoom(c, args)
+			if del != nil {
+				pos = srv.appendLog(del)
+			}
+			if err != nil {
+				resp.WriteError(&cl.out, err.Error())
+				return
+			}
+		}
+		if entry := c.handler(args, &cl.out, srv.store); entry != nil && live {
 			pos = srv.appendLog(entry)
 		}
 	}()
@@ -445,7 +516,7 @@ func (srv *server) execute(cl *client, v resp.Value, w io.Writer, logWrites bool
 
 // exec runs cl's queued commands as one unit. It holds writeMu for
 // the whole queue, so other clients see all or nothing.
-func (srv *server) exec(cl *client, w io.Writer, logWrites bool) int64 {
+func (srv *server) exec(cl *client, w io.Writer, live bool) int64 {
 	if !cl.inMulti {
 		resp.WriteError(w, "ERR EXEC without MULTI")
 		return 0
@@ -468,11 +539,23 @@ func (srv *server) exec(cl *client, w io.Writer, logWrites bool) int64 {
 
 		var entries [][]string
 		for _, q := range queue {
+			if live {
+				// Evictions are logged inside the transaction, just before
+				// the command that needed the room.
+				del, err := srv.makeRoom(q.cmd, q.args)
+				if del != nil {
+					entries = append(entries, del)
+				}
+				if err != nil {
+					resp.WriteError(&cl.out, err.Error())
+					continue
+				}
+			}
 			if entry := q.cmd.handler(q.args, &cl.out, srv.store); entry != nil {
 				entries = append(entries, entry)
 			}
 		}
-		if len(entries) == 0 || !logWrites {
+		if len(entries) == 0 || !live {
 			return
 		}
 		srv.appendLog([]string{"MULTI"})

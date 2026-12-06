@@ -207,6 +207,18 @@ func assertConsistent(t *testing.T, s *Store) {
 			t.Fatalf("key %q in expires but not in data", key)
 		}
 	}
+
+	// The running total must equal a from-scratch recount.
+	var total int64
+	for key, e := range s.data {
+		if want := sizeOf(key, e.value); e.size != want {
+			t.Fatalf("key %q: size = %d; recomputed %d", key, e.size, want)
+		}
+		total += e.size
+	}
+	if s.used != total {
+		t.Fatalf("used = %d; recomputed %d", s.used, total)
+	}
 }
 
 func TestLazyDeleteCleansBothMaps(t *testing.T) {

@@ -5,7 +5,8 @@ A Redis-compatible in-memory key-value server written in Go. It uses Redis wire 
 ## Features
 
 - **RESP protocol**: a streaming parser that handles split and pipelined commands, binary-safe values, and malformed input without crashing
-- **Commands**: `PING` `ECHO` `SET` `GET` `DEL` `EXISTS` `INCR` `DECR` `TTL` `PTTL` `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `MULTI` `EXEC` `DISCARD`
+- **Commands**: `PING` `ECHO` `SET` `GET` `DEL` `EXISTS` `INCR` `DECR` `TTL` `PTTL` `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `MULTI` `EXEC` `DISCARD` `DBSIZE` `INFO`
+- **Memory limit**: `-maxmemory` with `noeviction` (writes fail with `OOM` error) or `allkeys-lru` (approximate LRU eviction by sampling). Evictions are logged to the AOF as `DEL`. `INFO memory` shows usage
 - **Transactions**: `MULTI` / `EXEC` / `DISCARD`. No other client's command, read or write, runs in the middle of an `EXEC`, and a transaction cut off by a crash is dropped on load rather than half-applied
 - **Key expiry**: `SET` with `EX` / `PX` / `EXAT` / `PXAT`; lazy expiry on access, and sampled background expiry
 - **Strings and lists**: lists are a ring buffer with O(1) push/pop at both ends
@@ -37,11 +38,13 @@ Stop the server and start it again and the data will be restored from `appendonl
 
 ### Flags
 
-| Flag           | Default          | Description                                   |
-| -------------- | ---------------- | --------------------------------------------- |
-| `-appendfsync` | `everysec`       | AOF durability: `always`, `everysec`, or `no` |
-| `-aof`         | `appendonly.aof` | Path to the append-only file                  |
-| `-pprof`       | `false`          | Serve profiling data on `localhost:6060`      |
+| Flag                | Default          | Description                                                    |
+| ------------------- | ---------------- | -------------------------------------------------------------- |
+| `-appendfsync`      | `everysec`       | AOF durability: `always`, `everysec`, or `no`                  |
+| `-aof`              | `appendonly.aof` | Path to the append-only file                                   |
+| `-pprof`            | `false`          | Serve profiling data on `localhost:6060`                       |
+| `-maxmemory`        | `0`              | Memory limit in bytes (estimated, see below); `0` is unlimited |
+| `-maxmemory-policy` | `noeviction`     | At the limit: `noeviction` or `allkeys-lru`                    |
 
 An invalid flag value prints an error to stderr and exits with status 2.
 
@@ -85,10 +88,16 @@ With reads taking the lock too, a reply written straight to the socket could sta
 `GET` reads under a shared lock. Only if the key has expired does it take the exclusive lock to delete it, and it checks again after switching locks, because another client may have rewritten the key in between.
 
 **Sampled background expiry.**
-Scanning every key holding the write lock would stall all clients on a large dataset. Like Redis, the expiry goroutine samples 20 keys that have a TTL, deletes the expired ones, and repeats only while more than 25% were expired. Keys with a TTL live in a separate map so samples are never wasted on keys that can't expire.
+Scanning every key holding the write lock would stall all clients on a large dataset. The expiry goroutine samples 20 keys that have a TTL, deletes the expired ones, and repeats only while more than 25% were expired. Keys with a TTL live in a separate map so samples are never wasted on keys that can't expire.
 
 **Logging expiry as an absolute time.**
 Logging `SET k v EX 10` as written would give the key a fresh 10 seconds on every restart. Every expiry option is converted to an absolute `PXAT <unix-ms>` before it is logged, so a key keeps its original deadline no matter when the server restarts.
+
+**Approximate LRU by sampling.**
+An exact LRU keeps keys in a linked list and moves a key to the front on every read. That's a write to shared state, so `GET` would need the exclusive lock and reads could no longer run in parallel. Instead each key stores its last-access time, and eviction looks at 5 keys and removes the oldest. The sample is the first 5 keys of a `range` over the map, which Go starts at a random position. `GET` updates the time while holding only the read lock, so the field is an `atomic.Int64`. The update only stores when the millisecond has changed, so many cores reading one hot key don't all write the same cache line. With no limit set, access times aren't tracked at all. Like `TTL` and `EXISTS` in Redis, those two commands don't count as a use.
+
+**Evictions go into the AOF as `DEL`.**
+If evictions weren't logged, replaying the AOF would bring the evicted keys back. Eviction happens in dispatch, under the write lock, just before the command that needs the room. The `DEL` is appended before that command's own entry, and inside `MULTI` ... `EXEC` if the command was in a transaction. Replay never evicts on its own: the LRU order at replay time differs from the live one, so it could pick different keys. It just applies the logged `DEL`s. A test runs 2,000 random commands against a small limit and checks that the replayed store has the same keys, values and memory estimate as the live one.
 
 **Handlers return what to log.**
 Each command handler returns the exact entry to append, or nothing. That one value covers "did it succeed?", "did it change anything?" (`DEL` of a missing key logs nothing), and "rewrite it before logging" (the `PXAT` conversion).
@@ -152,6 +161,14 @@ All tests run under the race detector. Coverage includes:
 - **Store**: expiry boundaries with a fake clock, lazy and active expiry, concurrent increments and pushes, map consistency invariants, list index clamping, and a model-based ring buffer test
 - **Commands**: replies and error messages for every command, multi-command sequences, `WRONGTYPE` in both directions, and exactly what each command logs
 - **Transactions**: every reply and error rule in a table test; an isolation test where readers, plain and transactional, must never see half of a concurrent transaction; concurrent transactions staying contiguous in the AOF and replaying identically; and a client that never reads not blocking others
+- **Memory limit**:
+  - The memory estimate matches a from-scratch recount after every kind of change, and returns to 0 once everything is removed.
+  - LRU eviction order with a fake clock.
+  - The exact `OOM` reply, with reads and frees still working.
+  - OOM inside `EXEC`.
+  - Evictions logged as `DEL` in the right place.
+  - Replay after thousands of evictions matches the live store.
+  - Concurrent reads, writes and evictions under `-race`.
 - **Shutdown** (over real TCP): idle clients don't delay it, a command in flight gets its reply and survives a restart, and a client that never reads is cut off at the timeout
 - **AOF**: round trips, reopening, every fsync policy, truncated tails at every cut point, transactions cut off at every point (dropped whole, file truncated before `MULTI`), mid-file corruption, and a full "write, restart, replay" cycle including expiry across a restart, and group commit (positions, buffering until `WaitDurable`, concurrent appends, and fsync batching with a slow fake disk)
 
