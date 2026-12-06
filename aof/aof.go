@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seanprevity/redis-go/resp"
@@ -38,13 +40,14 @@ func ParsePolicy(s string) (SyncPolicy, error) {
 const syncInterval = time.Second
 
 type AOF struct {
-	file   *os.File
+	file   atomic.Pointer[os.File] // swapped by Rewrite; syncLoop reads it without a lock
 	path   string
 	policy SyncPolicy
 
-	mu       sync.Mutex    // guards pending and appended
-	pending  *bytes.Buffer // entries in memory, not in the file yet
-	appended int64         // total bytes ever appended (end of latest entry)
+	mu         sync.Mutex    // guards pending, appended and rewriteBuf
+	pending    *bytes.Buffer // entries in memory, not in the file yet
+	appended   int64         // total bytes ever appended (end of latest entry)
+	rewriteBuf *bytes.Buffer // non-nil during a rewrite: a copy of every Append since it began
 
 	flushMu sync.Mutex // ensures only one goroutine writes to the file at a time
 	flushed int64      // bytes written to the file so far
@@ -54,23 +57,39 @@ type AOF struct {
 	closeOnce sync.Once
 	closeErr  error
 	syncFn    func() error // fsync for SyncAlways; tests replace it
+
+	closed       atomic.Bool  // set by Close; a running rewrite gives up
+	beforeRename func() error // test hook: runs before Rewrite's final step
+}
+
+var (
+	ErrRewriteInProgress = errors.New("ERR Background append only file rewriting already in progress")
+	errClosed            = errors.New("aof closed during rewrite")
+)
+
+// tempPath is where Rewrite builds the new file.
+func tempPath(path string) string {
+	return path + ".rewrite.tmp"
 }
 
 // Opens the file and initializes the AOF and its policy
 func Open(path string, policy SyncPolicy) (*AOF, error) {
+	if err := os.Remove(tempPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return nil, err
 	}
 
 	a := &AOF{
-		file:    file,
 		path:    path,
 		policy:  policy,
 		pending: new(bytes.Buffer),
 	}
-
-	a.syncFn = a.file.Sync
+	a.file.Store(file)
+	a.syncFn = func() error { return a.file.Load().Sync() }
 
 	if policy == SyncEverySec {
 		a.stop = make(chan struct{})
@@ -92,7 +111,8 @@ func (a *AOF) syncLoop(interval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			if err := a.file.Sync(); err != nil {
+			// The file may have just been swapped out and closed by Rewrite.
+			if err := a.file.Load().Sync(); err != nil && !errors.Is(err, os.ErrClosed) {
 				fmt.Fprintf(os.Stderr, "aof fsync failed: %v\n", err)
 			}
 		case <-a.stop:
@@ -122,7 +142,7 @@ func (a *AOF) flushLocked() error {
 	a.mu.Unlock()
 
 	if batch.Len() > 0 {
-		if _, err := a.file.Write(batch.Bytes()); err != nil {
+		if _, err := a.file.Load().Write(batch.Bytes()); err != nil {
 			return err
 		}
 		if a.policy == SyncAlways {
@@ -145,9 +165,130 @@ func (a *AOF) Append(cmd []string) (int64, error) {
 	if err := resp.WriteArray(a.pending, cmd); err != nil {
 		return 0, err
 	}
+	if a.rewriteBuf != nil {
+		a.rewriteBuf.Write(a.pending.Bytes()[before:])
+	}
 
 	a.appended += int64(a.pending.Len() - before)
 	return a.appended, nil
+}
+
+// BeginRewrite starts copying every Append into the rewrite buffer.
+func (a *AOF) BeginRewrite() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.rewriteBuf != nil {
+		return ErrRewriteInProgress
+	}
+	a.rewriteBuf = new(bytes.Buffer)
+	return nil
+}
+
+// catchUpLimit: Rewrite drains the buffer without locks until a pass is
+// smaller than this, so little is left for the locked final step.
+const catchUpLimit = 64 * 1024
+
+// Rewrite writes snapshot's entries plus everything appended since
+// BeginRewrite to a temp file, then renames it over the AOF. On error the old
+// file is untouched and the temp file is removed.
+func (a *AOF) Rewrite(snapshot func(emit func([]string) error) error) error {
+	tmp := tempPath(a.path)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_RDWR|os.O_APPEND, 0644)
+	if err != nil {
+		a.endRewrite()
+		return err
+	}
+	swapped := false
+	defer func() {
+		if !swapped {
+			f.Close()
+			os.Remove(tmp)
+			a.endRewrite()
+		}
+	}()
+
+	w := bufio.NewWriterSize(f, 64*1024)
+	err = snapshot(func(cmd []string) error {
+		if a.closed.Load() {
+			return errClosed
+		}
+		return resp.WriteArray(w, cmd)
+	})
+	if err != nil {
+		return err
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+
+	// Add newly written commands to new file
+	for {
+		a.mu.Lock()
+		chunk := a.rewriteBuf
+		a.rewriteBuf = new(bytes.Buffer)
+		a.mu.Unlock()
+		if _, err := f.Write(chunk.Bytes()); err != nil {
+			return err
+		}
+		if chunk.Len() < catchUpLimit {
+			break
+		}
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if a.beforeRename != nil {
+		if err := a.beforeRename(); err != nil {
+			return err
+		}
+	}
+
+	// Final step: no batch may reach the old file and no Append may happen
+	// until the new file is in place.
+	a.flushMu.Lock()
+	defer a.flushMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.closed.Load() {
+		return errClosed
+	}
+	if _, err := f.Write(a.rewriteBuf.Bytes()); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, a.path); err != nil {
+		return err
+	}
+	swapped = true
+	if err := syncDir(a.path); err != nil {
+		fmt.Fprintf(os.Stderr, "aof: fsync directory after rewrite: %v\n", err)
+	}
+
+	a.file.Swap(f).Close()
+	a.pending = new(bytes.Buffer)
+	a.flushed = a.appended
+	a.rewriteBuf = nil
+	return nil
+}
+
+// endRewrite stops buffering after a failed rewrite.
+func (a *AOF) endRewrite() {
+	a.mu.Lock()
+	a.rewriteBuf = nil
+	a.mu.Unlock()
+}
+
+// syncDir fsyncs the directory holding path, so a rename survives a crash.
+func syncDir(path string) error {
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // Load replays the AOF, calling apply for each command in order.
@@ -180,7 +321,7 @@ func (a *AOF) Load(apply func(resp.Value)) error {
 			} else {
 				return nil // clean end of file
 			}
-			return a.file.Truncate(cut)
+			return a.file.Load().Truncate(cut)
 		}
 		if err != nil {
 			return fmt.Errorf("aof: corrupt at byte %d: %w", good, err)
@@ -218,6 +359,7 @@ func isWord(v resp.Value, word string) bool {
 // more, and closes the file.
 func (a *AOF) Close() error {
 	a.closeOnce.Do(func() {
+		a.closed.Store(true)
 		if a.stop != nil {
 			close(a.stop)
 			<-a.done
@@ -226,9 +368,10 @@ func (a *AOF) Close() error {
 		a.flushMu.Lock()
 		defer a.flushMu.Unlock()
 
+		f := a.file.Load()
 		flushErr := a.flushLocked()
-		syncErr := a.file.Sync()
-		closeErr := a.file.Close()
+		syncErr := f.Sync()
+		closeErr := f.Close()
 		a.closeErr = errors.Join(flushErr, syncErr, closeErr)
 	})
 	return a.closeErr

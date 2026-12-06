@@ -35,6 +35,8 @@ type server struct {
 	conns   map[net.Conn]struct{} // live client connections
 	closing bool                  // set once shutdown starts to deny new connections
 	wg      sync.WaitGroup        // one count per live connection goroutine
+
+	rewrites sync.WaitGroup // running AOF rewrites
 }
 
 func newServer(st *store.Store, log *aof.AOF) *server {
@@ -206,11 +208,13 @@ func main() {
 
 	srv := newServer(st, aofLog)
 
+	loadStart := time.Now()
 	if err := srv.replay(aofLog); err != nil {
 		fmt.Println("load aof:", err)
 		aofLog.Close()
 		return
 	}
+	fmt.Printf("loaded %s in %v (%d keys)\n", *aofPath, time.Since(loadStart).Round(time.Millisecond), st.DBSize())
 
 	ln, err := net.Listen("tcp", ":6379")
 	if err != nil {
@@ -237,6 +241,7 @@ func main() {
 	if err := aofLog.Close(); err != nil {
 		fmt.Println("close aof:", err)
 	}
+	srv.rewrites.Wait() // a running rewrite gives up once the AOF is closed
 	st.Close()
 	fmt.Println("shutdown complete")
 }

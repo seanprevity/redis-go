@@ -26,27 +26,29 @@ type command struct {
 }
 
 var commandHandlers = map[string]command{
-	"PING":    {handlePing, -1, false, false},
-	"ECHO":    {handleEcho, 2, false, false},
-	"SET":     {handleSet, -3, true, true},
-	"GET":     {handleGet, 2, false, false},
-	"DEL":     {handleDel, -2, true, false},
-	"EXISTS":  {handleExists, -2, false, false},
-	"INCR":    {handleIncr, 2, true, true},
-	"DECR":    {handleDecr, 2, true, true},
-	"TTL":     {handleTTL, 2, false, false},
-	"PTTL":    {handlePTTL, 2, false, false},
-	"LPUSH":   {pushHandler("lpush", true), -3, true, true},
-	"RPUSH":   {pushHandler("rpush", false), -3, true, true},
-	"LPOP":    {popHandler("lpop", true), 2, true, false},
-	"RPOP":    {popHandler("rpop", false), 2, true, false},
-	"LLEN":    {handleLlen, 2, false, false},
-	"LRANGE":  {handleLRange, 4, false, false},
-	"DBSIZE":  {handleDBSize, 1, false, false},
-	"INFO":    {handleInfo, -1, false, false},
-	"MULTI":   {nil, 1, false, false},
-	"EXEC":    {nil, 1, false, false},
-	"DISCARD": {nil, 1, false, false},
+	"PING":   {handlePing, -1, false, false},
+	"ECHO":   {handleEcho, 2, false, false},
+	"SET":    {handleSet, -3, true, true},
+	"GET":    {handleGet, 2, false, false},
+	"DEL":    {handleDel, -2, true, false},
+	"EXISTS": {handleExists, -2, false, false},
+	"INCR":   {handleIncr, 2, true, true},
+	"DECR":   {handleDecr, 2, true, true},
+	"TTL":    {handleTTL, 2, false, false},
+	"PTTL":   {handlePTTL, 2, false, false},
+	"LPUSH":  {pushHandler("lpush", true), -3, true, true},
+	"RPUSH":  {pushHandler("rpush", false), -3, true, true},
+	"LPOP":   {popHandler("lpop", true), 2, true, false},
+	"RPOP":   {popHandler("rpop", false), 2, true, false},
+	"LLEN":   {handleLlen, 2, false, false},
+	"LRANGE": {handleLRange, 4, false, false},
+	"DBSIZE": {handleDBSize, 1, false, false},
+	"INFO":   {handleInfo, -1, false, false},
+	// nil handler: needs the server, run by srv.call
+	"BGREWRITEAOF": {nil, 1, false, false},
+	"MULTI":        {nil, 1, false, false},
+	"EXEC":         {nil, 1, false, false},
+	"DISCARD":      {nil, 1, false, false},
 }
 
 func (c command) arityOK(n int) bool {
@@ -79,6 +81,7 @@ func (cl *client) flushOut(w io.Writer) {
 }
 
 type queuedCmd struct {
+	name string
 	cmd  command
 	args []resp.Value
 }
@@ -480,7 +483,7 @@ func (srv *server) execute(cl *client, v resp.Value, w io.Writer, live bool) int
 	}
 
 	if cl.inMulti {
-		cl.queue = append(cl.queue, queuedCmd{c, args})
+		cl.queue = append(cl.queue, queuedCmd{name, c, args})
 		resp.WriteSimple(w, "QUEUED")
 		return 0
 	}
@@ -506,7 +509,7 @@ func (srv *server) execute(cl *client, v resp.Value, w io.Writer, live bool) int
 				return
 			}
 		}
-		if entry := c.handler(args, &cl.out, srv.store); entry != nil && live {
+		if entry := srv.call(name, c, args, &cl.out); entry != nil && live {
 			pos = srv.appendLog(entry)
 		}
 	}()
@@ -551,7 +554,7 @@ func (srv *server) exec(cl *client, w io.Writer, live bool) int64 {
 					continue
 				}
 			}
-			if entry := q.cmd.handler(q.args, &cl.out, srv.store); entry != nil {
+			if entry := srv.call(q.name, q.cmd, q.args, &cl.out); entry != nil {
 				entries = append(entries, entry)
 			}
 		}
@@ -566,6 +569,71 @@ func (srv *server) exec(cl *client, w io.Writer, live bool) int64 {
 	}()
 	cl.flushOut(w)
 	return pos
+}
+
+// call runs one command and returns its AOF entry. Caller holds writeMu.
+func (srv *server) call(name string, c command, args []resp.Value, w io.Writer) []string {
+	if name == "BGREWRITEAOF" {
+		srv.bgRewrite(w)
+		return nil
+	}
+	return c.handler(args, w, srv.store)
+}
+
+// bgRewrite snapshots the store and rewrites the AOF in the background.
+// Caller holds writeMu, so no write lands between Snapshot and BeginRewrite.
+func (srv *server) bgRewrite(w io.Writer) {
+	if srv.aof == nil {
+		resp.WriteError(w, "ERR no append only file to rewrite")
+		return
+	}
+	if err := srv.aof.BeginRewrite(); err != nil {
+		resp.WriteError(w, err.Error())
+		return
+	}
+
+	snap := srv.store.Snapshot()
+
+	srv.rewrites.Go(func() {
+		start := time.Now()
+		err := srv.aof.Rewrite(func(emit func([]string) error) error {
+			return emitSnapshot(snap, emit)
+		})
+		if err != nil {
+			fmt.Printf("aof rewrite failed: %v\n", err)
+			return
+		}
+		fmt.Printf("aof rewrite done: %d keys in %v\n", len(snap), time.Since(start).Round(time.Millisecond))
+	})
+	resp.WriteSimple(w, "Background append only file rewriting started")
+}
+
+// rewriteChunk is how many list items go in one RPUSH.
+const rewriteChunk = 64
+
+// emitSnapshot turns a snapshot into the commands that rebuild it.
+func emitSnapshot(recs []store.Record, emit func([]string) error) error {
+	for _, r := range recs {
+		if r.List == nil {
+			entry := []string{"SET", r.Key, r.Str}
+			if !r.ExpireAt.IsZero() {
+				entry = append(entry, "PXAT", strconv.FormatInt(r.ExpireAt.UnixMilli(), 10))
+			}
+			if err := emit(entry); err != nil {
+				return err
+			}
+			continue
+		}
+
+		// Lists never have a TTL (only SET sets one).
+		for i := 0; i < len(r.List); i += rewriteChunk {
+			chunk := r.List[i:min(i+rewriteChunk, len(r.List))]
+			if err := emit(append([]string{"RPUSH", r.Key}, chunk...)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // appendLog adds entry to the AOF and returns its end position.

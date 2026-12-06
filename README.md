@@ -5,12 +5,13 @@ A Redis-compatible in-memory key-value server written in Go. It uses Redis wire 
 ## Features
 
 - **RESP protocol**: a streaming parser that handles split and pipelined commands, binary-safe values, and malformed input without crashing
-- **Commands**: `PING` `ECHO` `SET` `GET` `DEL` `EXISTS` `INCR` `DECR` `TTL` `PTTL` `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `MULTI` `EXEC` `DISCARD` `DBSIZE` `INFO`
+- **Commands**: `PING` `ECHO` `SET` `GET` `DEL` `EXISTS` `INCR` `DECR` `TTL` `PTTL` `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `MULTI` `EXEC` `DISCARD` `DBSIZE` `INFO` `BGREWRITEAOF`
 - **Memory limit**: `-maxmemory` with `noeviction` (writes fail with `OOM` error) or `allkeys-lru` (approximate LRU eviction by sampling). Evictions are logged to the AOF as `DEL`. `INFO memory` shows usage
 - **Transactions**: `MULTI` / `EXEC` / `DISCARD`. No other client's command, read or write, runs in the middle of an `EXEC`, and a transaction cut off by a crash is dropped on load rather than half-applied
 - **Key expiry**: `SET` with `EX` / `PX` / `EXAT` / `PXAT`; lazy expiry on access, and sampled background expiry
 - **Strings and lists**: lists are a ring buffer with O(1) push/pop at both ends
 - **Persistence**: append-only file (AOF) loaded on startup, with 3 fsync policies (`always` / `everysec` / `no`) and group commit, so concurrent writes share a single write and fsync
+- **AOF rewrite**: `BGREWRITEAOF` compacts the log to one command per key in the background, keeps writes made during the rewrite, and swaps the new file in atomically
 - **Crash recovery**: a half-written final command is detected and truncated, while corruption mid-file stops startup
 - **Concurrent clients**: one goroutine per connection; reads run in parallel, writes are ordered so the AOF always matches memory
 - **Graceful shutdown**: on Ctrl-C or SIGTERM, commands already received finish and get their replies, idle clients are disconnected at once, and the AOF closes only after every connection is done (5-second limit for stuck clients)
@@ -105,6 +106,12 @@ Each command handler returns the exact entry to append, or nothing. That one val
 **Recovering from a crash mid-write.**
 A crash while appending leaves half a command at the end of the file. The parser distinguishes a clean end of input (`io.EOF`) from one in the middle of a value (`io.ErrUnexpectedEOF`). On startup, a truncated final command is dropped and the file is cut back to the last complete command, so new appends start cleanly. Damage anywhere else is an error and the file is left untouched.
 
+**AOF rewrite without `fork()`.**
+Redis rewrites the AOF in a forked child process, which gets a frozen copy of memory for free. The new file is that frozen copy plus every write made after the fork, which the parent buffers. Go can't fork, and walking the live data a few keys at a time doesn't work. `BGREWRITEAOF` copies the whole dataset in memory at one instant, and the rewrite buffer starts at that same instant. It runs as a read command, holding the shared side of the command lock, so no write can land between the copy and the start of buffering, while reads keep going. The copy is cheap because Go strings are immutable: values are shared, not copied, and only list item headers are duplicated. Copying 1M keys takes **~42 ms**, and that's the only time writes wait. Writing the file, which is the slow part, happens in a background goroutine with no lock held. Copy-on-write (writers save a key's old value during a rewrite) would remove the pause entirely, at the cost of a lot more complexity.
+
+**Swapping in the new file safely.**
+The new file is built at `<aof>.rewrite.tmp`. It holds the snapshot (`SET k v [PXAT ms]` for strings, `RPUSH` in chunks of 64 items for lists, expired keys skipped), then the buffered writes. Most of the buffer is drained with no lock held. The final step takes `flushMu` and then `mu`, so no group-commit batch can go to the old file and no new entry can arrive. In that step it writes the last of the buffer, fsyncs, renames the temp file, fsyncs, and switches the file handle. Entries still pending for the old file are dropped there, because each one is already in the snapshot or buffer. A leftover temp file is deleted on startup. If the rewrite fails, or the server shuts down during it, the temp file is removed and the old file keeps receiving writes as normal.
+
 **A ring buffer for lists (found by benchmarking).**
 Lists started as a Go slice. Benchmarking showed `LPUSH` falling from ~3.9k to ~2.1k ops/s as the list grew, because each push to the front copied the whole list. Replacing it with a growable ring buffer made pushes and pops at both ends constant time: **LPUSH went from 2.6k to 140k ops/s (~53×)**. A model-based test checks the ring buffer against a plain slice over 10,000 random operations to catch wraparound bugs.
 
@@ -149,37 +156,33 @@ The `always` row is the mean of 3 runs, with Redis run as `redis-server --append
 
 Without pipelining, the write limit rose from about 140k to about 183k ops/s, because the AOF system call no longer happens while holding the write lock.
 
+### AOF rewrite
+
+The AOF was built with `redis-benchmark`: 1M `INCR` on one key, 1M `SET` over 100k keys, and 200k `LPUSH` onto one list (all `-P 16`). Startup time is the median of 3 restarts (the server prints it as `loaded ... in`).
+
+|                  | Before rewrite | After rewrite |
+| ---------------- | -------------- | ------------- |
+| File size        | 93.2 MB        | **6.4 MB**    |
+| Startup (replay) | 1.33 s         | **85 ms**     |
+
+The rewrite itself took 47 ms for 100k keys. Writes waited only for the in-memory copy (about 42 ms per 1M keys, from `BenchmarkSnapshot`).
+
 ## Testing
 
 ```bash
 go test -race ./...
 ```
 
-All tests run under the race detector. Coverage includes:
-
-- **Parser**: every RESP type, binary values containing `\r\n`, pipelined input, malformed and truncated input at every cut point
-- **Store**: expiry boundaries with a fake clock, lazy and active expiry, concurrent increments and pushes, map consistency invariants, list index clamping, and a model-based ring buffer test
-- **Commands**: replies and error messages for every command, multi-command sequences, `WRONGTYPE` in both directions, and exactly what each command logs
-- **Transactions**: every reply and error rule in a table test; an isolation test where readers, plain and transactional, must never see half of a concurrent transaction; concurrent transactions staying contiguous in the AOF and replaying identically; and a client that never reads not blocking others
-- **Memory limit**:
-  - The memory estimate matches a from-scratch recount after every kind of change, and returns to 0 once everything is removed.
-  - LRU eviction order with a fake clock.
-  - The exact `OOM` reply, with reads and frees still working.
-  - OOM inside `EXEC`.
-  - Evictions logged as `DEL` in the right place.
-  - Replay after thousands of evictions matches the live store.
-  - Concurrent reads, writes and evictions under `-race`.
-- **Shutdown** (over real TCP): idle clients don't delay it, a command in flight gets its reply and survives a restart, and a client that never reads is cut off at the timeout
-- **AOF**: round trips, reopening, every fsync policy, truncated tails at every cut point, transactions cut off at every point (dropped whole, file truncated before `MULTI`), mid-file corruption, and a full "write, restart, replay" cycle including expiry across a restart, and group commit (positions, buffering until `WaitDurable`, concurrent appends, and fsync batching with a slow fake disk)
+Testing covers the Parser, Store, Commands, Transactions, Memory management, AOF, Shutdown.
 
 ## Limitations
 
 - Only strings and lists (no hashes, sets, or sorted sets)
 - No RDB snapshots, replication, or authentication
 - Transactions have no `WATCH` / `UNWATCH` (optimistic locking)
-- The AOF is never compacted, so it grows with every write
+- The AOF is only compacted when `BGREWRITEAOF` is run. Writes pause briefly while the snapshot is copied (about 42 ms per 1M keys)
 
 ## Future work
 
-- **AOF rewrite**: compact the log down to the current dataset in the background
+- **Automatic AOF rewrite**: start `BGREWRITEAOF` when the file grows past a threshold (Redis's `auto-aof-rewrite-percentage`)
 - **`WATCH` / `UNWATCH`**: abort an `EXEC` if a watched key changed since it was watched

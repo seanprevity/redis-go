@@ -196,6 +196,42 @@ func (s *Store) MemoryInfo() (used, maxmemory int64, policy Policy, evicted int6
 	return s.used, s.maxmemory, s.policy, s.evicted
 }
 
+// Record is one key in a Snapshot.
+type Record struct {
+	Key      string
+	Str      string
+	List     []string
+	ExpireAt time.Time
+}
+
+// Snapshot copies every unexpired key. Strings are shared (immutable); list
+// items are copied. The caller must stop writes for a consistent snapshot.
+func (s *Store) Snapshot() []Record {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+
+	now := s.now()
+	recs := make([]Record, 0, len(s.data))
+	for key, e := range s.data {
+		exp := s.expires[key]
+		if expired(exp, now) {
+			continue
+		}
+		r := Record{Key: key, ExpireAt: exp}
+		switch v := e.value.(type) {
+		case string:
+			r.Str = v
+		case *list:
+			r.List = make([]string, v.n)
+			for i := range v.n {
+				r.List[i] = v.buf[v.at(i)]
+			}
+		}
+		recs = append(recs, r)
+	}
+	return recs
+}
+
 func (s *Store) Set(key, value string, exp Expiry) time.Time {
 	s.lock.Lock()
 	defer s.lock.Unlock()

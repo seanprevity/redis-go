@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -249,5 +250,16 @@ func BenchmarkSet(b *testing.B) {
 				i++
 			}
 		})
+	}
+}
+
+// BenchmarkSnapshot is the write pause of BGREWRITEAOF: writes wait for this copy.
+func BenchmarkSnapshot(b *testing.B) {
+	s := NewStore()
+	for i := range 1_000_000 {
+		s.Set("key:"+strconv.Itoa(i), "value", Expiry{})
+	}
+	for b.Loop() {
+		s.Snapshot()
 	}
 }
