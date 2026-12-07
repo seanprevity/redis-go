@@ -3,6 +3,7 @@ package resp
 import (
 	"fmt"
 	"io"
+	"strconv"
 )
 
 // writes a simple string: +OK\r\n
@@ -39,6 +40,22 @@ func WriteInteger(w io.Writer, n int64) error {
 func WriteArrayHeader(w io.Writer, n int) error {
 	_, err := fmt.Fprintf(w, "*%d\r\n", n)
 	return err
+}
+
+// AppendArray appends items to dst as an array of bulk strings, without
+// allocating when dst has room.
+func AppendArray(dst []byte, items []string) []byte {
+	dst = append(dst, '*')
+	dst = strconv.AppendInt(dst, int64(len(items)), 10)
+	dst = append(dst, '\r', '\n')
+	for _, s := range items {
+		dst = append(dst, '$')
+		dst = strconv.AppendInt(dst, int64(len(s)), 10)
+		dst = append(dst, '\r', '\n')
+		dst = append(dst, s...)
+		dst = append(dst, '\r', '\n')
+	}
+	return dst
 }
 
 // writes an array of bulk strings with the * header

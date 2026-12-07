@@ -5,13 +5,14 @@ A Redis-compatible in-memory key-value server written in Go. It uses Redis wire 
 ## Features
 
 - **RESP protocol**: a streaming parser that handles split and pipelined commands, binary-safe values, and malformed input without crashing
-- **Commands**: `PING` `ECHO` `SET` `GET` `DEL` `EXISTS` `INCR` `DECR` `TTL` `PTTL` `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `MULTI` `EXEC` `DISCARD` `DBSIZE` `INFO` `BGREWRITEAOF`
+- **Commands**: `PING` `ECHO` `SET` `GET` `DEL` `EXISTS` `INCR` `DECR` `TTL` `PTTL` `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `MULTI` `EXEC` `DISCARD` `DBSIZE` `INFO` `FLUSHALL` `BGREWRITEAOF` `REPLICAOF`
 - **Memory limit**: `-maxmemory` with `noeviction` (writes fail with `OOM` error) or `allkeys-lru` (approximate LRU eviction by sampling). Evictions are logged to the AOF as `DEL`. `INFO memory` shows usage
 - **Transactions**: `MULTI` / `EXEC` / `DISCARD`. No other client's command, read or write, runs in the middle of an `EXEC`, and a transaction cut off by a crash is dropped on load rather than half-applied
 - **Key expiry**: `SET` with `EX` / `PX` / `EXAT` / `PXAT`; lazy expiry on access, and sampled background expiry
 - **Strings and lists**: lists are a ring buffer with O(1) push/pop at both ends
 - **Persistence**: append-only file (AOF) loaded on startup, with 3 fsync policies (`always` / `everysec` / `no`) and group commit, so concurrent writes share a single write and fsync
 - **AOF rewrite**: `BGREWRITEAOF` compacts the log to one command per key in the background, keeps writes made during the rewrite, and swaps the new file in atomically
+- **Replication**: `REPLICAOF host port` (or `-replicaof host:port`) makes a read-only replica: a full sync, then every write streamed live. Replicas reconnect on their own, can have replicas of their own, and `REPLICAOF NO ONE` promotes one to a primary. `INFO replication` shows the role, link status and offsets
 - **Crash recovery**: a half-written final command is detected and truncated, while corruption mid-file stops startup
 - **Concurrent clients**: one goroutine per connection; reads run in parallel, writes are ordered so the AOF always matches memory
 - **Graceful shutdown**: on Ctrl-C or SIGTERM, commands already received finish and get their replies, idle clients are disconnected at once, and the AOF closes only after every connection is done (5-second limit for stuck clients)
@@ -37,6 +38,20 @@ redis-cli lrange queue 0 -1        # 1) "a" 2) "b" 3) "c"
 
 Stop the server and start it again and the data will be restored from `appendonly.aof`.
 
+### Replication
+
+```bash
+go run . -port 6379 -aof primary.aof
+go run . -port 6380 -aof replica.aof -replicaof localhost:6379   # another terminal
+```
+
+```bash
+redis-cli -p 6379 set k v
+redis-cli -p 6380 get k            # "v"
+redis-cli -p 6380 set k x          # (error) READONLY You can't write against a read only replica.
+redis-cli -p 6380 replicaof no one # promote: 6380 keeps its data and accepts writes
+```
+
 ### Flags
 
 | Flag                | Default          | Description                                                    |
@@ -46,6 +61,8 @@ Stop the server and start it again and the data will be restored from `appendonl
 | `-pprof`            | `false`          | Serve profiling data on `localhost:6060`                       |
 | `-maxmemory`        | `0`              | Memory limit in bytes (estimated, see below); `0` is unlimited |
 | `-maxmemory-policy` | `noeviction`     | At the limit: `noeviction` or `allkeys-lru`                    |
+| `-port`             | `6379`           | TCP port to listen on                                          |
+| `-replicaof`        | (none)           | Start as a replica of `host:port`                              |
 
 An invalid flag value prints an error to stderr and exits with status 2.
 
@@ -59,6 +76,7 @@ flowchart LR
     D --> S[(store<br/>data + expires maps)]
     D -->|successful writes| A[aof<br/>append-only file]
     A -->|replay on startup| D
+    D -->|same writes| R[replicas<br/>full sync + live stream]
     X[expiry goroutine] -.samples & deletes.-> S
 ```
 
@@ -111,6 +129,15 @@ Redis rewrites the AOF in a forked child process, which gets a frozen copy of me
 
 **Swapping in the new file safely.**
 The new file is built at `<aof>.rewrite.tmp`. It holds the snapshot (`SET k v [PXAT ms]` for strings, `RPUSH` in chunks of 64 items for lists, expired keys skipped), then the buffered writes. Most of the buffer is drained with no lock held. The final step takes `flushMu` and then `mu`, so no group-commit batch can go to the old file and no new entry can arrive. In that step it writes the last of the buffer, fsyncs, renames the temp file, fsyncs, and switches the file handle. Entries still pending for the old file are dropped there, because each one is already in the snapshot or buffer. A leftover temp file is deleted on startup. If the rewrite fails, or the server shuts down during it, the temp file is removed and the old file keeps receiving writes as normal.
+
+**Replication reuses the rewrite snapshot.**
+A full sync needs what an AOF rewrite needs: a copy of the data at one instant, plus every write made after it. A replica connects and sends `PSYNC ? -1`. The primary copies the data with the same in-memory `Snapshot`, and registers the replica for the live stream while holding the same lock, so each write is in the snapshot or in the stream, never both and never neither. It replies `+FULLRESYNC <replid> <offset>`, then the snapshot as one length-prefixed bulk string, then the writes. The snapshot uses the same commands as a rewritten AOF (`SET ... PXAT`, chunked `RPUSH`), not Redis's RDB format, so only redis-go servers can replicate from each other. The stream is exactly what goes into the AOF, including eviction `DEL`s and `MULTI` ... `EXEC` wrappers, so a replica applies the same writes in the same order. A test runs 8 writers during a full sync of 20k keys and checks the replica matches exactly. It fails if registration is moved outside the lock.
+
+**Loading the snapshot as one transaction.**
+The replica runs the snapshot as `MULTI`, `FLUSHALL`, the snapshot commands, `EXEC`, through the normal transaction path. Its clients never see a half-loaded dataset, because `EXEC` holds the write lock throughout. The replica's own AOF gets the same transaction, and a transaction without its `EXEC` is dropped on load, so a crash mid-sync leaves the replica's previous data intact. Everything after the snapshot is applied like a client's commands, logged to the replica's AOF, and fed to any replicas of its own. Replicas don't evict: they apply the primary's `DEL`s.
+
+**Never block a write for a slow replica.**
+Writes are fed to replicas while holding the write lock, so feeding only appends to a per-replica queue; a goroutine per replica does the socket writes. If a replica stops reading and its queue passes 256 MB (Redis's default limit), the primary drops it, closing the socket so even a stuck write returns. The replica then reconnects and does a fresh full sync. Under load, the writer pauses for 1 ms after a small send so writes go out in batches. Profiling showed that sending each write on its own spent about 20% of CPU on system calls and wake-ups.
 
 **A ring buffer for lists (found by benchmarking).**
 Lists started as a Go slice. Benchmarking showed `LPUSH` falling from ~3.9k to ~2.1k ops/s as the list grew, because each push to the front copied the whole list. Replacing it with a growable ring buffer made pushes and pops at both ends constant time: **LPUSH went from 2.6k to 140k ops/s (~53×)**. A model-based test checks the ring buffer against a plain slice over 10,000 random operations to catch wraparound bugs.
@@ -167,22 +194,37 @@ The AOF was built with `redis-benchmark`: 1M `INCR` on one key, 1M `SET` over 10
 
 The rewrite itself took 47 ms for 100k keys. Writes waited only for the in-memory copy (about 42 ms per 1M keys, from `BenchmarkSnapshot`).
 
+### Replication
+
+SET throughput on the primary with a replica attached (`appendfsync everysec`). "Discard-only" is a client that sends `PSYNC` and throws the stream away, which isolates the primary's cost; the real replica shares the same laptop's cores.
+
+|                     | No replica | Discard-only replica | Real replica |
+| ------------------- | ---------- | -------------------- | ------------ |
+| SET                 | 173k       | 174k                 | 165k         |
+| SET (`-P 16`)       | 795k       | **730k**             | 655k         |
+
+The first version cost 33% at `-P 16`; batching socket writes and removing per-write allocations brought it to 8%. After both benchmarks, both servers reported the same offset, 504,000,000 bytes. A full sync of 982k keys was a 44 MB snapshot, which the replica loaded in 1.15 s.
+
 ## Testing
 
 ```bash
 go test -race ./...
 ```
 
-Testing covers the Parser, Store, Commands, Transactions, Memory management, AOF, Shutdown.
+Testing covers the Parser, Store, Commands, Transactions, Memory management, AOF, Replication, Shutdown.
 
 ## Limitations
 
 - Only strings and lists (no hashes, sets, or sorted sets)
-- No RDB snapshots, replication, or authentication
+- No RDB snapshots or authentication
+- Replication is asynchronous and full-resync only: a write reaches replicas when it's appended, before fsync, so a replica can have a write the primary loses in a crash, and every reconnect copies the whole dataset. The snapshot travels as one bulk string, so it's capped at 512 MB, and the replica holds it in memory while loading it
+- Replicas expire keys by their own clock. TTLs are sent as absolute times, but if the clocks differ, a write on a key right at its expiry (like `INCR`) can give different results
 - Transactions have no `WATCH` / `UNWATCH` (optimistic locking)
 - The AOF is only compacted when `BGREWRITEAOF` is run. Writes pause briefly while the snapshot is copied (about 42 ms per 1M keys)
 
 ## Future work
 
 - **Automatic AOF rewrite**: start `BGREWRITEAOF` when the file grows past a threshold (Redis's `auto-aof-rewrite-percentage`)
+- **Partial resync**: keep a backlog of recent writes so a replica that briefly disconnects only gets what it missed (`PSYNC <replid> <offset>`)
+- **Expiry from the primary**: have the primary send `DEL` when a key expires, as Redis does, so replicas don't depend on their own clock
 - **`WATCH` / `UNWATCH`**: abort an `EXEC` if a watched key changed since it was watched

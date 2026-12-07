@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,10 +39,29 @@ type server struct {
 	wg      sync.WaitGroup        // one count per live connection goroutine
 
 	rewrites sync.WaitGroup // running AOF rewrites
+
+	// replications
+	replid             string
+	replMu             sync.Mutex
+	replicas           map[*replica]struct{} // guarded by replMu
+	masterOffset       atomic.Int64          // bytes of writes fed to replicas
+	feedBuf            []byte                // feedReplicas' scratch space; guarded by writeMu
+	replicaBufferLimit int
+	link               atomic.Pointer[link] // nil when this server is a primary
+	links              sync.WaitGroup       // running link goroutines
+	linkRetry          time.Duration        // wait before reconnecting to the primary
 }
 
 func newServer(st *store.Store, log *aof.AOF) *server {
-	return &server{store: st, aof: log, conns: make(map[net.Conn]struct{})}
+	return &server{
+		store:              st,
+		aof:                log,
+		conns:              make(map[net.Conn]struct{}),
+		replid:             newReplID(),
+		replicas:           make(map[*replica]struct{}),
+		replicaBufferLimit: defaultReplicaBufferLimit,
+		linkRetry:          time.Second,
+	}
 }
 
 // serve accepts clients until ln is closed.
@@ -156,6 +177,13 @@ func (srv *server) handleConnection(conn net.Conn) {
 			return
 		}
 
+		if isPSYNC(v) && !cl.inMulti {
+			if flushReplies() == nil {
+				srv.serveReplica(conn, reader, writer)
+			}
+			return
+		}
+
 		if pos := srv.handleCommand(cl, v, writer); pos > end {
 			end = pos
 		}
@@ -174,6 +202,8 @@ func main() {
 	pprofFlag := flag.Bool("pprof", false, "serve profiling data on localhost:6060")
 	maxmemory := flag.Int64("maxmemory", 0, "memory limit in bytes (estimated); 0 means unlimited")
 	evictionFlag := flag.String("maxmemory-policy", "noeviction", "at the limit: noeviction or allkeys-lru")
+	port := flag.Int("port", 6379, "TCP port to listen on")
+	replicaOf := flag.String("replicaof", "", "start as a replica of host:port")
 	flag.Parse()
 
 	// A bad flag value exits with status 2
@@ -190,6 +220,14 @@ func main() {
 	if *maxmemory < 0 {
 		fmt.Fprintf(os.Stderr, "invalid maxmemory %d (want bytes >= 0)\n", *maxmemory)
 		os.Exit(2)
+	}
+	var primaryHost, primaryPort string
+	if *replicaOf != "" {
+		primaryHost, primaryPort, err = net.SplitHostPort(*replicaOf)
+		if p, perr := strconv.Atoi(primaryPort); err != nil || perr != nil || p < 0 || p > 65535 {
+			fmt.Fprintf(os.Stderr, "invalid replicaof %q (want host:port)\n", *replicaOf)
+			os.Exit(2)
+		}
 	}
 
 	if *pprofFlag {
@@ -216,7 +254,7 @@ func main() {
 	}
 	fmt.Printf("loaded %s in %v (%d keys)\n", *aofPath, time.Since(loadStart).Round(time.Millisecond), st.DBSize())
 
-	ln, err := net.Listen("tcp", ":6379")
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
 	if err != nil {
 		fmt.Println("error listening:", err)
 		aofLog.Close()
@@ -228,12 +266,20 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Printf("listening on :6379 (appendfsync=%s, maxmemory=%d, maxmemory-policy=%s)\n", *fsyncFlag, *maxmemory, eviction)
+	role := "primary"
+	if primaryHost != "" {
+		srv.writeMu.Lock()
+		srv.startLink(primaryHost, primaryPort)
+		srv.writeMu.Unlock()
+		role = "replica of " + *replicaOf
+	}
+	fmt.Printf("listening on :%d as %s (appendfsync=%s, maxmemory=%d, maxmemory-policy=%s)\n", *port, role, *fsyncFlag, *maxmemory, eviction)
 	go srv.serve(ln)
 	<-ctx.Done()
 	stop() // a second Ctrl-C kills the process at once
 
 	fmt.Println("shutting down")
+	srv.stopReplication() // no more writes from a primary
 	if forced := srv.shutdown(ln, shutdownTimeout); forced > 0 {
 		fmt.Printf("closed %d connection(s) that did not finish within %v\n", forced, shutdownTimeout)
 	}

@@ -26,26 +26,28 @@ type command struct {
 }
 
 var commandHandlers = map[string]command{
-	"PING":   {handlePing, -1, false, false},
-	"ECHO":   {handleEcho, 2, false, false},
-	"SET":    {handleSet, -3, true, true},
-	"GET":    {handleGet, 2, false, false},
-	"DEL":    {handleDel, -2, true, false},
-	"EXISTS": {handleExists, -2, false, false},
-	"INCR":   {handleIncr, 2, true, true},
-	"DECR":   {handleDecr, 2, true, true},
-	"TTL":    {handleTTL, 2, false, false},
-	"PTTL":   {handlePTTL, 2, false, false},
-	"LPUSH":  {pushHandler("lpush", true), -3, true, true},
-	"RPUSH":  {pushHandler("rpush", false), -3, true, true},
-	"LPOP":   {popHandler("lpop", true), 2, true, false},
-	"RPOP":   {popHandler("rpop", false), 2, true, false},
-	"LLEN":   {handleLlen, 2, false, false},
-	"LRANGE": {handleLRange, 4, false, false},
-	"DBSIZE": {handleDBSize, 1, false, false},
-	"INFO":   {handleInfo, -1, false, false},
+	"PING":     {handlePing, -1, false, false},
+	"ECHO":     {handleEcho, 2, false, false},
+	"SET":      {handleSet, -3, true, true},
+	"GET":      {handleGet, 2, false, false},
+	"DEL":      {handleDel, -2, true, false},
+	"EXISTS":   {handleExists, -2, false, false},
+	"INCR":     {handleIncr, 2, true, true},
+	"DECR":     {handleDecr, 2, true, true},
+	"TTL":      {handleTTL, 2, false, false},
+	"PTTL":     {handlePTTL, 2, false, false},
+	"LPUSH":    {pushHandler("lpush", true), -3, true, true},
+	"RPUSH":    {pushHandler("rpush", false), -3, true, true},
+	"LPOP":     {popHandler("lpop", true), 2, true, false},
+	"RPOP":     {popHandler("rpop", false), 2, true, false},
+	"LLEN":     {handleLlen, 2, false, false},
+	"LRANGE":   {handleLRange, 4, false, false},
+	"DBSIZE":   {handleDBSize, 1, false, false},
+	"FLUSHALL": {handleFlushAll, -1, true, false},
 	// nil handler: needs the server, run by srv.call
+	"INFO":         {nil, -1, false, false},
 	"BGREWRITEAOF": {nil, 1, false, false},
+	"REPLICAOF":    {nil, 3, true, false},
 	"MULTI":        {nil, 1, false, false},
 	"EXEC":         {nil, 1, false, false},
 	"DISCARD":      {nil, 1, false, false},
@@ -63,6 +65,7 @@ type client struct {
 	inMulti bool
 	failed  bool        // a command was rejected while queuing; EXEC will abort
 	queue   []queuedCmd // validated commands waiting for EXEC
+	link    *link       // set when this client applies a primary's stream
 
 	// out collects a reply while writeMu is held. It is copied to the
 	// connection only after the lock is released, so a client that stops
@@ -78,6 +81,16 @@ func (cl *client) flushOut(w io.Writer) {
 	} else {
 		cl.out.Reset()
 	}
+}
+
+// endTxn leaves MULTI and forgets the queue.
+func (cl *client) endTxn() {
+	cl.inMulti, cl.failed, cl.queue = false, false, nil
+}
+
+// returns whether cl applies a stream from a stale/stopped link.
+func (cl *client) stale() bool {
+	return cl.link != nil && cl.link.stopped.Load()
 }
 
 type queuedCmd struct {
@@ -370,21 +383,36 @@ func handleDBSize(_ []resp.Value, w io.Writer, s *store.Store) []string {
 	return nil
 }
 
-// handleInfo supports the memory and stats sections.
-func handleInfo(args []resp.Value, w io.Writer, s *store.Store) []string {
-	memory, stats := len(args) == 0, len(args) == 0
+func handleFlushAll(args []resp.Value, w io.Writer, s *store.Store) []string {
+	for _, a := range args {
+		if opt := strings.ToUpper(a.Str); opt != "SYNC" && opt != "ASYNC" {
+			resp.WriteError(w, "ERR syntax error")
+			return nil
+		}
+	}
+	s.Flush()
+	resp.WriteSimple(w, "OK")
+	return []string{"FLUSHALL"}
+}
+
+// info supports the memory, stats, and replication sections.
+func (srv *server) info(args []resp.Value, w io.Writer) {
+	all := len(args) == 0
+	memory, stats, repl := all, all, all
 	for _, a := range args {
 		switch strings.ToLower(a.Str) {
 		case "default", "all", "everything":
-			memory, stats = true, true
+			memory, stats, repl = true, true, true
 		case "memory":
 			memory = true
 		case "stats":
 			stats = true
+		case "replication":
+			repl = true
 		}
 	}
 
-	used, maxmemory, policy, evicted := s.MemoryInfo()
+	used, maxmemory, policy, evicted := srv.store.MemoryInfo()
 	var sections []string
 	if memory {
 		sections = append(sections, fmt.Sprintf("# Memory\r\nused_memory:%d\r\nmaxmemory:%d\r\nmaxmemory_policy:%s\r\n",
@@ -393,8 +421,10 @@ func handleInfo(args []resp.Value, w io.Writer, s *store.Store) []string {
 	if stats {
 		sections = append(sections, fmt.Sprintf("# Stats\r\nevicted_keys:%d\r\n", evicted))
 	}
+	if repl {
+		sections = append(sections, srv.replicationInfo())
+	}
 	resp.WriteBulk(w, strings.Join(sections, "\r\n"))
-	return nil
 }
 
 // makeRoom runs before a denyOOM command. It asks the store to make room for
@@ -453,7 +483,7 @@ func (srv *server) execute(cl *client, v resp.Value, w io.Writer, live bool) int
 	}
 	if !c.arityOK(len(v.Array)) {
 		if name == "EXEC" && cl.inMulti {
-			*cl = client{}
+			cl.endTxn()
 			resp.WriteError(w, "EXECABORT Transaction discarded because of: "+strings.TrimPrefix(wrongArgsError(name), "ERR "))
 			return 0
 		}
@@ -475,14 +505,25 @@ func (srv *server) execute(cl *client, v resp.Value, w io.Writer, live bool) int
 			resp.WriteError(w, "ERR DISCARD without MULTI")
 			return 0
 		}
-		*cl = client{}
+		cl.endTxn()
 		resp.WriteSimple(w, "OK")
 		return 0
 	case "EXEC":
 		return srv.exec(cl, w, live)
 	}
 
+	// Only the primary's stream may write to a replica. REPLICAOF stays
+	// allowed so a replica can be promoted.
+	if c.write && name != "REPLICAOF" && cl.link == nil && srv.link.Load() != nil {
+		cl.reject(w, readOnlyError)
+		return 0
+	}
+
 	if cl.inMulti {
+		if name == "REPLICAOF" {
+			cl.reject(w, "ERR Command not allowed inside a transaction")
+			return 0
+		}
 		cl.queue = append(cl.queue, queuedCmd{name, c, args})
 		resp.WriteSimple(w, "QUEUED")
 		return 0
@@ -499,7 +540,11 @@ func (srv *server) execute(cl *client, v resp.Value, w io.Writer, live bool) int
 			srv.writeMu.RLock()
 			defer srv.writeMu.RUnlock()
 		}
-		if live {
+		if cl.stale() {
+			return
+		}
+		// A replica doesn't evict; it applies the primary's DELs.
+		if live && cl.link == nil {
 			del, err := srv.makeRoom(c, args)
 			if del != nil {
 				pos = srv.appendLog(del)
@@ -525,7 +570,7 @@ func (srv *server) exec(cl *client, w io.Writer, live bool) int64 {
 		return 0
 	}
 	queue, failed := cl.queue, cl.failed
-	*cl = client{}
+	cl.endTxn()
 
 	if failed {
 		resp.WriteError(w, "EXECABORT Transaction discarded because of previous errors.")
@@ -539,10 +584,13 @@ func (srv *server) exec(cl *client, w io.Writer, live bool) int64 {
 	func() {
 		srv.writeMu.Lock()
 		defer srv.writeMu.Unlock()
+		if cl.stale() {
+			return
+		}
 
 		var entries [][]string
 		for _, q := range queue {
-			if live {
+			if live && cl.link == nil {
 				// Evictions are logged inside the transaction, just before
 				// the command that needed the room.
 				del, err := srv.makeRoom(q.cmd, q.args)
@@ -573,8 +621,15 @@ func (srv *server) exec(cl *client, w io.Writer, live bool) int64 {
 
 // call runs one command and returns its AOF entry. Caller holds writeMu.
 func (srv *server) call(name string, c command, args []resp.Value, w io.Writer) []string {
-	if name == "BGREWRITEAOF" {
+	switch name {
+	case "BGREWRITEAOF":
 		srv.bgRewrite(w)
+		return nil
+	case "INFO":
+		srv.info(args, w)
+		return nil
+	case "REPLICAOF":
+		srv.replicaOf(args, w)
 		return nil
 	}
 	return c.handler(args, w, srv.store)
@@ -636,8 +691,10 @@ func emitSnapshot(recs []store.Record, emit func([]string) error) error {
 	return nil
 }
 
-// appendLog adds entry to the AOF and returns its end position.
+// appendLog adds entry to the AOF and the replication stream and returns its
+// AOF end position. Caller holds writeMu.Lock.
 func (srv *server) appendLog(entry []string) int64 {
+	srv.feedReplicas(entry)
 	if srv.aof == nil {
 		return 0
 	}

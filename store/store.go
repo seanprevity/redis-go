@@ -196,6 +196,15 @@ func (s *Store) MemoryInfo() (used, maxmemory int64, policy Policy, evicted int6
 	return s.used, s.maxmemory, s.policy, s.evicted
 }
 
+// Flush deletes every key. The evicted counter is kept.
+func (s *Store) Flush() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.data = make(map[string]*entry)
+	s.expires = make(map[string]time.Time)
+	s.used = 0
+}
+
 // Record is one key in a Snapshot.
 type Record struct {
 	Key      string

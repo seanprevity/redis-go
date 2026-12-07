@@ -56,6 +56,27 @@ func TestMemoryAccounting(t *testing.T) {
 
 // lruStore has keys a, b, c written 1ms apart, then a read again, so the
 // least recently used key is b. Limit 200 fits exactly three 66-byte keys.
+// Flush empties data, expires, and the memory estimate but keeps evicted_keys.
+func TestFlush(t *testing.T) {
+	s := NewStore()
+	s.SetMaxMemory(1000, AllKeysLRU)
+	s.Set("a", strings.Repeat("x", 600), Expiry{TTL: time.Hour})
+	s.Push("l", []string{"1", "2"}, false)
+	s.Evict(500)
+	_, _, _, evicted := s.MemoryInfo()
+
+	s.Flush()
+	assertConsistent(t, s)
+	if n := s.DBSize(); n != 0 {
+		t.Fatalf("DBSize = %d after Flush; want 0", n)
+	}
+	if used, _, _, ev := s.MemoryInfo(); used != 0 || ev != evicted {
+		t.Fatalf("used = %d, evicted = %d after Flush; want 0, %d", used, ev, evicted)
+	}
+	s.Set("b", "v", Expiry{})
+	assertConsistent(t, s)
+}
+
 func lruStore(t *testing.T, policy Policy) (s *Store, tick func()) {
 	t.Helper()
 	current := time.UnixMilli(1_000_000)

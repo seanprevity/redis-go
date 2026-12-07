@@ -304,3 +304,14 @@ func TestWriteArrayHeader(t *testing.T) {
 		t.Errorf("parsed %+v; want [OK 7 ERR boom]", v)
 	}
 }
+
+// AppendArray produces the same bytes as WriteArray and appends to dst.
+func TestAppendArray(t *testing.T) {
+	for _, items := range [][]string{{}, {"PING"}, {"SET", "k", ""}, {"RPUSH", "l", strings.Repeat("x", 1234), "a\r\nb"}} {
+		var want bytes.Buffer
+		WriteArray(&want, items)
+		if got := AppendArray([]byte("pre"), items); string(got) != "pre"+want.String() {
+			t.Errorf("AppendArray(%q) = %q; want %q", items, got, "pre"+want.String())
+		}
+	}
+}

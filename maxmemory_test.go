@@ -93,7 +93,7 @@ func TestAllKeysLRUEvictsLeastRecentlyUsed(t *testing.T) {
 		{cmd("EXISTS", "a", "b", "c", "d"), ":3\r\n"},
 		{cmd("EXISTS", "b"), ":0\r\n"},
 		{cmd("DBSIZE"), ":3\r\n"},
-		{cmd("INFO"), bulk("# Memory\r\nused_memory:198\r\nmaxmemory:250\r\nmaxmemory_policy:allkeys-lru\r\n" +
+		{cmd("INFO", "memory", "stats"), bulk("# Memory\r\nused_memory:198\r\nmaxmemory:250\r\nmaxmemory_policy:allkeys-lru\r\n" +
 			"\r\n# Stats\r\nevicted_keys:1\r\n")},
 	})
 }
